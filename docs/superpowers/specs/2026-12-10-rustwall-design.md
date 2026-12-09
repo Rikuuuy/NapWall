@@ -1,0 +1,93 @@
+# RustWall: Design
+
+Status: draft, awaiting owner approval
+Source brief: `IDEA-BRIEF.md` (repo root). This document narrows and decides; where it is silent, the brief applies.
+
+## Intent
+
+A small, native, open-source Windows app in Rust that plays a local MP4 or GIF as the desktop wallpaper, behind the desktop icons. The owner wants it mainly because existing wallpaper engines do far more than needed; this one should do only animated wallpaper and use as few resources as possible. It is also a portfolio project, so the code and README should be clean and explain the architecture.
+
+Success: the owner sets an MP4 or GIF on their own Windows 11 laptop, it plays behind the icons, the laptop stays cool and quiet, and quitting leaves a normal desktop.
+
+## Goals (MVP)
+
+Everything in the brief's "MVP scope" and "Acceptance criteria for MVP", plus the resource targets below.
+
+### Resource targets (owner-approved)
+
+Measured on the owner's laptop (Windows 11 Home, Intel Arc integrated GPU), release build:
+
+| State | CPU (whole process, % of total) | RAM (private working set) | Other |
+|---|---|---|---|
+| Playing 1080p H.264 MP4 | < 3% | < 80 MB | Decoding runs on the GPU's Video Decode engine (visible in Task Manager / `GPU Engine` perf counters) |
+| Playing a typical GIF | < 3% | < 80 MB | |
+| Paused (manual or auto) | ~0% | no growth | No presents, no timer-driven wakeups; the thread blocks waiting for messages/events |
+
+These numbers are the bar. If a target can't be met, report the measured number and the reason rather than silently relaxing it.
+
+## Non-goals
+
+Everything in the brief's "Explicit non-goals". Also not in MVP: audio playback, per-monitor wallpapers, playlists, static images, WebM, start-with-Windows (all post-MVP per the brief).
+
+## Anti-goals (would count as failure even if it "works")
+
+- A black, frozen, or stale desktop after exit or crash.
+- Desktop icons, desktop right-click, or icon drag/drop broken while running.
+- The wallpaper window stealing focus or appearing in Alt-Tab / taskbar.
+- Busy loops or polling timers while paused (usage must really drop).
+- Bundling FFmpeg or a large runtime to get video working.
+
+## Constraints
+
+- Windows 10/11, Windows 11 is the primary test target. Rust stable, MSVC toolchain.
+- `windows` crate for Win32/COM/D3D11/Media Foundation. All `unsafe` lives in a platform layer behind safe wrappers.
+- No FFmpeg unless Media Foundation is shown to be impractical, with licensing and binary-size impact documented first (brief rule).
+- Prerequisite: the machine currently has no Rust and no MSVC Build Tools. Installing them (rustup stable-x86_64-pc-windows-msvc, Visual Studio 2022 Build Tools with the C++ workload and a Windows SDK, via winget) needs the owner's explicit OK at the time it happens.
+- The workspace is not yet a git repo; it becomes one.
+
+## Approaches considered
+
+**A. Media Foundation Media Engine (`IMFMediaEngine`) + D3D11 swap chain. Chosen.**
+Windows handles demux, hardware decode, timing, looping (`SetLoop`), and mute. Each frame we call `TransferVideoFrame` into the swap chain back buffer with a destination rect computed from the fit mode; the GPU's fixed-function video processor does scaling and color conversion. Least code, lowest expected usage. Tradeoff: less control over the pipeline. An FPS cap only reduces presents, while the video is still decoded at its native rate, which is cheap because it runs in hardware.
+
+**B. Source Reader + own D3D11 renderer.** We pull NV12 frames and do our own timing, looping, and color-conversion shader. Full control, about 2-3x the code, more room for bugs (for example a black flash on loop). It would at best match A on usage.
+
+**C. wgpu.** Dropped: MF texture interop is awkward, the binary is larger, and the overhead is higher. This works against the core goal.
+
+The owner asked for the best option; A was recommended and accepted.
+
+GIF goes through its own path in any approach: decode in Rust (`gif` crate), compose frames correctly (disposal, transparency), upload to a D3D11 texture, draw with the same fit-mode math.
+
+## Decided parts of the how
+
+- **Desktop integration:** Progman/WorkerW technique, done first as a spike with a moving test pattern (brief Milestone 0). The wallpaper window must be non-activating and hidden from Alt-Tab/taskbar. When Explorer restarts (listen for the `TaskbarCreated` broadcast), the app re-attaches or exits cleanly; it never leaves the desktop broken.
+- **Rendering:** D3D11 device shared with Media Foundation through `IMFDXGIDeviceManager`; one flip-model swap chain on the wallpaper window. Rendering is event/vsync-driven while playing and fully stopped while paused.
+- **Fit modes:** Fill, Fit, Stretch, Center, implemented as one pure function (source size, target size, mode) -> rects, shared by MP4 and GIF and unit-tested.
+- **App shell:** system tray only (choose file, pause/resume, fit mode, pause-on-fullscreen toggle, pause-on-battery toggle, exit). No settings window.
+- **Auto-pause:** fullscreen foreground app, session lock (`WTSRegisterSessionNotification`), and battery (power status notifications). Resume automatically when the condition clears, unless the user paused manually.
+- **Exit/restore:** on exit (normal, tray Exit, or Ctrl+C/console close), destroy the wallpaper window and force Explorer to repaint the user's normal wallpaper so no frozen frame remains.
+- **Errors:** unsupported codec, corrupt file, or unsupported extension shows a readable message (message box or tray balloon) and leaves the app running with the previous state. No panics reach the user.
+
+## My calls (owner hasn't weighed in; correct if wrong)
+
+- **Pause on battery defaults to ON.** The target machine is a laptop and power use is the point of the project.
+- **FPS cap is in the MVP** (options: source rate (default), 15, 24, 30, 60). The brief lists it under rendering requirements, and it is the main extra lever for usage.
+- **Config:** TOML at `%APPDATA%\RustWall\config.toml` (last file, fit mode, toggles, FPS cap). A missing or corrupt config falls back to defaults without crashing.
+- **Name:** keep "RustWall" (brief placeholder) until the owner renames it.
+- **License:** MIT OR Apache-2.0 dual license (Rust ecosystem convention).
+- **Multi-monitor in MVP:** wallpaper plays on the primary monitor. Other monitors must not turn black or frozen; they keep the normal wallpaper or show the same video, whichever the spike shows is cleaner. Full multi-monitor is post-MVP.
+
+## Verification
+
+- Automated: `cargo build --release`, `cargo clippy -- -D warnings`, `cargo test` (fit-mode math, config load/save/fallback, GIF frame timing/disposal on sample files).
+- Resource measurement: a scripted measurement (e.g. `Get-Counter` / `typeperf` over 60 s) of CPU %, private working set, and GPU Video Decode engine utilization while playing a 1080p H.264 sample and while paused. Results go in the README.
+- Manual, by the owner, because an agent can't see the screen: after Milestone 0 and again at the end, check that icons are clickable, desktop right-click works, nothing shows in Alt-Tab, Explorer restart (Task Manager -> restart Windows Explorer) is survived, and exit leaves a normal desktop. The build pauses at Milestone 0 for this check before continuing.
+
+## Left to the builder
+
+- Exact WorkerW attach sequence for current Windows 11 builds (research and verify; it is the highest-risk part).
+- Crate choices beyond `windows` and `gif` (tray, TOML, error handling), favoring small dependencies.
+- GIF memory strategy (streaming vs. bounded cache), as long as large GIFs don't blow past the RAM target.
+- Fullscreen-detection heuristic details.
+- Module layout (the brief's suggested layout is a reasonable default).
+- Sourcing test media (a 1080p H.264 MP4 and a few GIFs) that can be legally committed or generated.

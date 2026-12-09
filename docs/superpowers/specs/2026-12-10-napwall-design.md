@@ -27,7 +27,7 @@ These numbers are the bar. If a target can't be met, report the measured number 
 
 ## Non-goals
 
-Everything in the brief's "Explicit non-goals". Also not in MVP: audio playback, per-monitor wallpapers, playlists, static images, WebM, start-with-Windows (all post-MVP per the brief).
+Everything in the brief's "Explicit non-goals". Also not in MVP: audio playback, a different file per monitor, playlists, static images, WebM, start-with-Windows (all post-MVP per the brief).
 
 ## Anti-goals (would count as failure even if it "works")
 
@@ -66,7 +66,7 @@ GIF goes through its own path in any approach: decode in Rust (`gif` crate), com
 - **App shell:** system tray only (choose file, pause/resume, fit mode, FPS cap, pause-on-fullscreen toggle, pause-when-covered toggle, pause-on-battery toggle, exit). No settings window.
 - **Crash scope (builder-check call, mine):** in-process restore only. A panic hook, an unhandled-exception filter, and logoff/shutdown handling restore the desktop. A hard kill (Task Manager End task, power loss) may leave a stale frame until the next launch, and the next launch cleans it up at startup. No watchdog process, because it would cost RAM against the target.
 - **Windows 10 (builder-check call, mine):** best effort. Only the owner's Windows 11 build is verified, and the README says Windows 10 is untested.
-- **Auto-pause:** fullscreen foreground app, session lock (`WTSRegisterSessionNotification`), battery (power status notifications), and **desktop covered** (owner decision): when the monitor showing the video is fully covered by ordinary windows, for example a maximized browser or editor, playback pauses even though nothing is fullscreen. Detection is event-driven (WinEvent hooks for foreground/location/minimize changes, then window-rect math that ignores minimized and cloaked windows), with no polling timer. Resume automatically when the condition clears, unless the user paused manually. Covered-pause has its own tray toggle, default ON.
+- **Auto-pause:** fullscreen foreground app, session lock (`WTSRegisterSessionNotification`), battery (power status notifications), and **desktop covered** (owner decision): when a monitor is fully covered by ordinary windows, for example a maximized browser or editor, drawing stops on that monitor even though nothing is fullscreen; playback pauses entirely when every monitor is covered (see Multi-monitor). Detection is event-driven (WinEvent hooks for foreground/location/minimize changes, then window-rect math that ignores minimized and cloaked windows), with no polling timer. Resume automatically when the condition clears, unless the user paused manually. Covered-pause has its own tray toggle, default ON.
 - **Exit/restore:** on exit (normal, tray Exit, or Ctrl+C/console close), destroy the wallpaper window and force Explorer to repaint the user's normal wallpaper so no frozen frame remains.
 - **Errors:** unsupported codec, corrupt file, or unsupported extension shows a readable message (message box or tray balloon) and leaves the app running with the previous state. No panics reach the user.
 
@@ -77,13 +77,13 @@ GIF goes through its own path in any approach: decode in Rust (`gif` crate), com
 - **Config:** TOML at `%APPDATA%\Napwall\config.toml` (last file, fit mode, toggles, FPS cap). A missing or corrupt config falls back to defaults without crashing.
 - **Name (owner decision):** Napwall. GitHub repo `rikuuuy/napwall`; Cargo package and binary `napwall`. The brief's "RustWall" placeholder is replaced everywhere.
 - **License:** MIT OR Apache-2.0 dual license (Rust ecosystem convention).
-- **Multi-monitor in MVP:** the owner uses an external monitor with the laptop now. The wallpaper plays on the primary monitor. Other monitors must not turn black or frozen; they keep the normal wallpaper or show the same video, whichever the spike shows is cleaner. Plugging or unplugging the external monitor and changing scaling or resolution must not break the desktop; the app re-attaches and re-sizes. Full multi-monitor (video on every monitor, per-monitor files) is post-MVP.
+- **Multi-monitor in MVP (owner decision, 2026-12-10):** the same wallpaper plays on **every** monitor. The owner's setup is a laptop panel (2880x1800, 200% scaling, 120 Hz) plus an external 1920x1080 primary. Fit mode is applied per monitor, because the monitors have different aspect ratios. The file is decoded once and drawn to every monitor, never decoded once per monitor (my call, for usage). Covered-pause works per monitor: drawing stops on a monitor that is fully covered, and playback pauses entirely only when every monitor is covered or another pause condition holds (my call). Plugging or unplugging a monitor and changing scaling or resolution must not break the desktop; the app re-attaches and re-sizes, and a newly attached monitor gets the video too. Per-monitor different files are post-MVP.
 
 ## Open source on GitHub (owner decision)
 
 - Public repo `rikuuuy/napwall`, created at the start and pushed throughout development so the commit history is visible. This design doc is committed; agent scratch files (`.agents/`) are not.
 - License MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
-- README per the brief: what it is, build instructions, architecture, limitations (Windows 10 untested, primary-monitor only in MVP), measured resource usage.
+- README per the brief: what it is, build instructions, architecture, limitations (Windows 10 untested, same file on every monitor in MVP), measured resource usage.
 - GitHub Actions CI on `windows-latest`: build, `clippy -D warnings`, `test` on every push and PR (my call; small and portfolio-friendly).
 - A release `.exe` on GitHub Releases only after the MVP has passed the owner's manual checks on their laptop.
 - Pushing needs GitHub CLI (`gh`) installed and the owner logged in as `rikuuuy` via `gh auth login`. The agent cannot log in on the owner's behalf.

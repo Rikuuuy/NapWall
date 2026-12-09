@@ -1,6 +1,6 @@
 # Napwall: Design
 
-Status: draft, awaiting owner approval
+Status: approved by owner, 2026-12-10
 Source brief: `IDEA-BRIEF.md` (repo root). This document narrows and decides; where it is silent, the brief applies.
 
 ## Intent
@@ -43,7 +43,7 @@ Everything in the brief's "Explicit non-goals". Also not in MVP: audio playback,
 - `windows` crate for Win32/COM/D3D11/Media Foundation. All `unsafe` lives in a platform layer behind safe wrappers.
 - No FFmpeg unless Media Foundation is shown to be impractical, with licensing and binary-size impact documented first (brief rule).
 - Prerequisite: the machine currently has no Rust and no MSVC Build Tools. Installing them (rustup stable-x86_64-pc-windows-msvc, Visual Studio 2022 Build Tools with the C++ workload and a Windows SDK, via winget) needs the owner's explicit OK at the time it happens.
-- The workspace is not yet a git repo; it becomes one.
+- The workspace is a local git repo (branch `master`); the GitHub remote `rikuuuy/napwall` is added once `gh` is installed and the owner has logged in.
 
 ## Approaches considered
 

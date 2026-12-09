@@ -1,4 +1,4 @@
-# RustWall: Design
+# Napwall: Design
 
 Status: draft, awaiting owner approval
 Source brief: `IDEA-BRIEF.md` (repo root). This document narrows and decides; where it is silent, the brief applies.
@@ -74,10 +74,19 @@ GIF goes through its own path in any approach: decode in Rust (`gif` crate), com
 
 - **Pause on battery defaults to ON.** The target machine is a laptop and power use is the point of the project.
 - **FPS cap is in the MVP** (options: source rate (default), 15, 24, 30, 60). The brief lists it under rendering requirements, and it is the main extra lever for usage.
-- **Config:** TOML at `%APPDATA%\RustWall\config.toml` (last file, fit mode, toggles, FPS cap). A missing or corrupt config falls back to defaults without crashing.
-- **Name:** keep "RustWall" (brief placeholder) until the owner renames it.
+- **Config:** TOML at `%APPDATA%\Napwall\config.toml` (last file, fit mode, toggles, FPS cap). A missing or corrupt config falls back to defaults without crashing.
+- **Name (owner decision):** Napwall. GitHub repo `rikuuuy/napwall`; Cargo package and binary `napwall`. The brief's "RustWall" placeholder is replaced everywhere.
 - **License:** MIT OR Apache-2.0 dual license (Rust ecosystem convention).
 - **Multi-monitor in MVP:** the owner uses an external monitor with the laptop now. The wallpaper plays on the primary monitor. Other monitors must not turn black or frozen; they keep the normal wallpaper or show the same video, whichever the spike shows is cleaner. Plugging or unplugging the external monitor and changing scaling or resolution must not break the desktop; the app re-attaches and re-sizes. Full multi-monitor (video on every monitor, per-monitor files) is post-MVP.
+
+## Open source on GitHub (owner decision)
+
+- Public repo ikuuuy/napwall, created at the start and pushed throughout development so the commit history is visible. This design doc is committed; agent scratch files (.agents/) are not.
+- License MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+- README per the brief: what it is, build instructions, architecture, limitations (Windows 10 untested, primary-monitor only in MVP), measured resource usage.
+- GitHub Actions CI on windows-latest: build, clippy -D warnings, 	est on every push and PR (my call; small and portfolio-friendly).
+- A release .exe on GitHub Releases only after the MVP has passed the owner's manual checks on their laptop.
+- Pushing needs GitHub CLI (gh) installed and the owner logged in as ikuuuy via gh auth login. The agent cannot log in on the owner's behalf.
 
 ## Verification
 

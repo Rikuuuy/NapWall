@@ -81,12 +81,12 @@ GIF goes through its own path in any approach: decode in Rust (`gif` crate), com
 
 ## Open source on GitHub (owner decision)
 
-- Public repo ikuuuy/napwall, created at the start and pushed throughout development so the commit history is visible. This design doc is committed; agent scratch files (.agents/) are not.
-- License MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE).
+- Public repo `rikuuuy/napwall`, created at the start and pushed throughout development so the commit history is visible. This design doc is committed; agent scratch files (`.agents/`) are not.
+- License MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
 - README per the brief: what it is, build instructions, architecture, limitations (Windows 10 untested, primary-monitor only in MVP), measured resource usage.
-- GitHub Actions CI on windows-latest: build, clippy -D warnings, 	est on every push and PR (my call; small and portfolio-friendly).
-- A release .exe on GitHub Releases only after the MVP has passed the owner's manual checks on their laptop.
-- Pushing needs GitHub CLI (gh) installed and the owner logged in as ikuuuy via gh auth login. The agent cannot log in on the owner's behalf.
+- GitHub Actions CI on `windows-latest`: build, `clippy -D warnings`, `test` on every push and PR (my call; small and portfolio-friendly).
+- A release `.exe` on GitHub Releases only after the MVP has passed the owner's manual checks on their laptop.
+- Pushing needs GitHub CLI (`gh`) installed and the owner logged in as `rikuuuy` via `gh auth login`. The agent cannot log in on the owner's behalf.
 
 ## Verification
 

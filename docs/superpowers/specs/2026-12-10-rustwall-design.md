@@ -63,8 +63,10 @@ GIF goes through its own path in any approach: decode in Rust (`gif` crate), com
 - **Desktop integration:** Progman/WorkerW technique, done first as a spike with a moving test pattern (brief Milestone 0). The wallpaper window must be non-activating and hidden from Alt-Tab/taskbar. When Explorer restarts (listen for the `TaskbarCreated` broadcast), the app re-attaches or exits cleanly; it never leaves the desktop broken.
 - **Rendering:** D3D11 device shared with Media Foundation through `IMFDXGIDeviceManager`; one flip-model swap chain on the wallpaper window. Rendering is event/vsync-driven while playing and fully stopped while paused.
 - **Fit modes:** Fill, Fit, Stretch, Center, implemented as one pure function (source size, target size, mode) -> rects, shared by MP4 and GIF and unit-tested.
-- **App shell:** system tray only (choose file, pause/resume, fit mode, pause-on-fullscreen toggle, pause-on-battery toggle, exit). No settings window.
-- **Auto-pause:** fullscreen foreground app, session lock (`WTSRegisterSessionNotification`), and battery (power status notifications). Resume automatically when the condition clears, unless the user paused manually.
+- **App shell:** system tray only (choose file, pause/resume, fit mode, FPS cap, pause-on-fullscreen toggle, pause-when-covered toggle, pause-on-battery toggle, exit). No settings window.
+- **Crash scope (builder-check call, mine):** in-process restore only. A panic hook, an unhandled-exception filter, and logoff/shutdown handling restore the desktop. A hard kill (Task Manager End task, power loss) may leave a stale frame until the next launch, and the next launch cleans it up at startup. No watchdog process, because it would cost RAM against the target.
+- **Windows 10 (builder-check call, mine):** best effort. Only the owner's Windows 11 build is verified, and the README says Windows 10 is untested.
+- **Auto-pause:** fullscreen foreground app, session lock (`WTSRegisterSessionNotification`), battery (power status notifications), and **desktop covered** (owner decision): when the monitor showing the video is fully covered by ordinary windows, for example a maximized browser or editor, playback pauses even though nothing is fullscreen. Detection is event-driven (WinEvent hooks for foreground/location/minimize changes, then window-rect math that ignores minimized and cloaked windows), with no polling timer. Resume automatically when the condition clears, unless the user paused manually. Covered-pause has its own tray toggle, default ON.
 - **Exit/restore:** on exit (normal, tray Exit, or Ctrl+C/console close), destroy the wallpaper window and force Explorer to repaint the user's normal wallpaper so no frozen frame remains.
 - **Errors:** unsupported codec, corrupt file, or unsupported extension shows a readable message (message box or tray balloon) and leaves the app running with the previous state. No panics reach the user.
 
@@ -75,19 +77,19 @@ GIF goes through its own path in any approach: decode in Rust (`gif` crate), com
 - **Config:** TOML at `%APPDATA%\RustWall\config.toml` (last file, fit mode, toggles, FPS cap). A missing or corrupt config falls back to defaults without crashing.
 - **Name:** keep "RustWall" (brief placeholder) until the owner renames it.
 - **License:** MIT OR Apache-2.0 dual license (Rust ecosystem convention).
-- **Multi-monitor in MVP:** wallpaper plays on the primary monitor. Other monitors must not turn black or frozen; they keep the normal wallpaper or show the same video, whichever the spike shows is cleaner. Full multi-monitor is post-MVP.
+- **Multi-monitor in MVP:** the owner uses an external monitor with the laptop now. The wallpaper plays on the primary monitor. Other monitors must not turn black or frozen; they keep the normal wallpaper or show the same video, whichever the spike shows is cleaner. Plugging or unplugging the external monitor and changing scaling or resolution must not break the desktop; the app re-attaches and re-sizes. Full multi-monitor (video on every monitor, per-monitor files) is post-MVP.
 
 ## Verification
 
 - Automated: `cargo build --release`, `cargo clippy -- -D warnings`, `cargo test` (fit-mode math, config load/save/fallback, GIF frame timing/disposal on sample files).
 - Resource measurement: a scripted measurement (e.g. `Get-Counter` / `typeperf` over 60 s) of CPU %, private working set, and GPU Video Decode engine utilization while playing a 1080p H.264 sample and while paused. Results go in the README.
-- Manual, by the owner, because an agent can't see the screen: after Milestone 0 and again at the end, check that icons are clickable, desktop right-click works, nothing shows in Alt-Tab, Explorer restart (Task Manager -> restart Windows Explorer) is survived, and exit leaves a normal desktop. The build pauses at Milestone 0 for this check before continuing.
+- Manual, by the owner, because an agent can't see the screen: after Milestone 0 and again at the end, check that icons are clickable, desktop right-click works, nothing shows in Alt-Tab, Explorer restart (Task Manager -> restart Windows Explorer) is survived, and exit leaves a normal desktop on both the laptop screen and the external monitor. The checklist also covers unplugging and replugging the external monitor, changing display scaling, and (at the end) that maximizing a window pauses playback and restoring it resumes. The build pauses at Milestone 0 for this check before continuing.
 
 ## Left to the builder
 
 - Exact WorkerW attach sequence for current Windows 11 builds (research and verify; it is the highest-risk part).
 - Crate choices beyond `windows` and `gif` (tray, TOML, error handling), favoring small dependencies.
 - GIF memory strategy (streaming vs. bounded cache), as long as large GIFs don't blow past the RAM target.
-- Fullscreen-detection heuristic details.
+- Fullscreen- and covered-detection heuristic details (within the event-driven, no-polling rule).
 - Module layout (the brief's suggested layout is a reasonable default).
 - Sourcing test media (a 1080p H.264 MP4 and a few GIFs) that can be legally committed or generated.

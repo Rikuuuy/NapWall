@@ -4,7 +4,7 @@
 
 **Goal:** A tray-only Rust app for Windows 11 that plays a local MP4 or GIF behind the desktop icons, pauses itself when the wallpaper can't be seen, and leaves a normal desktop when it exits.
 
-**Architecture:** Two threads. The UI thread owns a hidden top-level controller window (message loop, tray, session/power/display notifications, WinEvent hooks) and the wallpaper child window attached under Explorer's `SHELLDLL_DefView`. The render thread owns one D3D11 device (shared with Media Foundation through `IMFDXGIDeviceManager`), one flip-model swap chain, and the current source (test pattern, GIF, or MP4), and it wakes only on a command event or a high-resolution waitable timer that is cancelled while paused. Pure logic (geometry, fit math, pacing, pause state, occlusion math, config, GIF composition) is safe Rust with unit tests; every `unsafe` block lives under `src/platform/`.
+**Architecture:** Two threads. The UI thread owns a hidden top-level controller window (message loop, tray, session/power/display notifications, WinEvent hooks) and one wallpaper child window per monitor, attached under Explorer's `SHELLDLL_DefView`. The render thread owns one D3D11 device (shared with Media Foundation through `IMFDXGIDeviceManager`), one flip-model swap chain per monitor window, and the single current source (test pattern, GIF, or MP4). The source is decoded once and each new frame is drawn to every monitor's swap chain with that monitor's own fit placement. The thread wakes only on a command event or a high-resolution waitable timer that is cancelled while paused. Pure logic (geometry, fit math, pacing, pause state, occlusion math, config, GIF composition) is safe Rust with unit tests; every `unsafe` block lives under `src/platform/`.
 
 **Tech Stack:** Rust stable (edition 2024, `rust-version = "1.85"`), `windows` 0.101, `gif` 0.14, `serde` 1 + `toml` 1, PowerShell scripts for probing and measurement, GitHub Actions on `windows-latest`.
 
@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Platform: Windows 10/11, Windows 11 is the primary test target; Windows 10 is best effort and the README says it is untested.
-- Toolchain: Rust stable, MSVC (`stable-x86_64-pc-windows-msvc`). Do not install anything; installing Rust, MSVC Build Tools or `gh` needs the owner's explicit OK.
+- Toolchain: Rust stable, MSVC (`stable-x86_64-pc-windows-msvc`), minimum rustc 1.85 (`rust-version`; edition 2024 and `windows` 0.101 need it). Installed on the owner's machine: rustc 1.100.1, clippy 0.1.100, MSVC Build Tools 2022, `gh` 2.106.1 (not logged in yet). Do not install or update anything; any install needs the owner's explicit OK.
 - Names: product "Napwall"; Cargo package and binary `napwall`; GitHub repo `rikuuuy/napwall`. The brief's "RustWall" appears nowhere.
 - License: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`).
 - Dependencies: `windows` (Win32/COM/D3D11/Media Foundation), `gif`, `serde` (derive), `toml`. Nothing else in `[dependencies]` without a commit message stating why. No FFmpeg, no wgpu, no tray/GUI crates.
@@ -24,18 +24,20 @@
 - Resource targets (release build, owner's laptop): playing 1080p H.264 MP4 < 3% CPU of total and < 80 MB private working set with decode on the GPU Video Decode engine; playing a typical GIF < 3% CPU, < 80 MB; paused ~0% CPU, no RAM growth, no presents, no timer-driven wakeups. If a target is missed, report the measured number and the reason; never relax it silently.
 - Anti-goals: no black/frozen/stale desktop after exit or crash; icons, desktop right-click and icon drag/drop keep working; the wallpaper window never takes focus or shows in Alt-Tab/taskbar; no busy loops or polling timers while paused.
 - Errors (unsupported extension, unsupported codec, corrupt file, missing file) show a readable message box and keep the previous state. No panic reaches the user.
-- Multi-monitor: the video plays on the primary monitor only; other monitors keep the normal wallpaper. Plug/unplug and scaling/resolution changes re-attach and re-size.
+- Multi-monitor: the same file plays on every monitor, with the fit mode applied per monitor (each monitor's own size and aspect ratio). The file is decoded once and drawn to every monitor; never one decoder or one GIF player per monitor. Covered-pause is per monitor: a fully covered monitor stops drawing; playback pauses entirely only when every monitor is covered or another pause condition holds. Plug/unplug and scaling/resolution changes re-attach and re-size, and a newly attached monitor gets the video too. A different file per monitor is post-MVP.
 - Git: branch `master`; `.agents/` is never committed; never force-push. After Task 2 every commit step ends with `git push`.
 - Gates: nothing after Task 6 starts until the owner approves the Milestone 0 checklist. The GitHub release (Task 20) happens only after the owner passes the final checklist (Task 19).
 - CI: GitHub Actions on `windows-latest` runs `cargo build --release --locked`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` on every push and PR. Tests that need a GPU or Media Foundation are `#[ignore]` and run locally with `-- --ignored`.
 
 ## Review Focus
 
-1. **The owner's real monitor layout.** Docked, the primary monitor is the external 1920×1080 at (0,0) and the laptop panel (2880×1800, 200% scaling, 120 Hz) sits to its left at x = −2880. The video must cover exactly the primary monitor with no offset, and the laptop panel must keep the normal wallpaper. Pinned by `geom::tests::primary_monitor_maps_into_progman_client_on_owner_layout` (Task 3) and the probe in Task 6.
-2. **Clicking the empty desktop or the taskbar.** That makes `Progman`/`WorkerW`/`Shell_TrayWnd` the foreground window, and those cover the whole monitor. It must not count as fullscreen or as covering the desktop. Pinned by `occlusion::tests::desktop_click_is_not_fullscreen` and `tool_and_shell_windows_do_not_cover` (Task 16).
-3. **Sleep/resume and GPU resets on the laptop.** `Present` or `TransferVideoFrame` can return `DXGI_ERROR_DEVICE_REMOVED`/`RESET` after the lid closes or a driver update. The wallpaper must recreate its device and continue, not freeze or go black. Pinned by `d3d::tests::device_loss_codes_trigger_recreate` (Task 4), recovery wired in Tasks 4, 9 and 11, checked by hand in Task 19.
-4. **Paths the owner actually has.** Paths contain spaces (`Wallpaper Engine`) and may contain non-ASCII characters, and the last file may be gone at startup (moved, deleted, USB drive unplugged). The path must survive config round-trips and Media Foundation; a missing file gives one message and a normal desktop. Pinned by `config::tests::round_trip_keeps_windows_path_with_spaces_and_non_ascii` (Task 13), `startup::tests::missing_config_file_is_reported_not_played` (Task 15) and the ignored MP4 test that loads from `with space\sample 1080p.mp4` (Task 11).
-5. **GIFs with 0/1-centisecond delays or a single frame.** A literal reading spins the render thread. Delays under 2 cs play at 100 ms (browser behavior) and a single-frame GIF schedules no wakeups. Pinned by `gif::tests::tiny_delays_are_clamped` and `single_frame_gif_is_static` (Task 8).
+1. **The owner's real monitor layout with mixed scaling.** Docked, the primary monitor is the external 1920×1080 at (0,0) and the laptop panel (2880×1800, 200% scaling, 120 Hz) sits to its left at x = −2880, so Progman's client origin is (−2880, 0). Each monitor's window must cover exactly that monitor in physical pixels: the laptop window is 2880×1800, not 1440×900, and neither window is offset. Pinned by `geom::tests::every_monitor_maps_into_progman_client_on_owner_layout` (Task 3) and the probe, which now requires the pattern on every screen (Tasks 3, 6).
+2. **Monitors disappearing and coming back.** Unplugging the external, closing the lid while docked, replugging, a monitor coming back under the same device name with a new resolution, and a moment with no monitors at all (lid closed, no external). No window may be left on a monitor that is gone, a returning monitor gets the video, and zero monitors must not crash or spin the timer. Pinned by `layout::tests::unplugged_monitor_is_removed`, `replugged_monitor_is_added`, `same_device_with_new_rect_is_resized` and `no_monitors_removes_every_window` (Task 5), checked by hand at the Task 6 gate.
+3. **Clicking the empty desktop or the taskbar.** That makes `Progman`/`WorkerW`/`Shell_TrayWnd`/`Shell_SecondaryTrayWnd` the foreground window, and those cover a whole monitor. It must not count as fullscreen or as covering any monitor. Pinned by `occlusion::tests::desktop_click_is_not_fullscreen` and `tool_and_shell_windows_do_not_cover` (Task 16).
+4. **Sleep/resume and GPU resets on the laptop.** `Present` or `TransferVideoFrame` can return `DXGI_ERROR_DEVICE_REMOVED`/`RESET` after the lid closes or a driver update. The wallpaper must recreate its device and every monitor's swap chain and continue, not freeze or go black on one monitor. Pinned by `d3d::tests::device_loss_codes_trigger_recreate` (Task 4), recovery wired in Tasks 4, 9 and 11, checked by hand in Task 19.
+5. **Paths the owner actually has.** Paths contain spaces (`Wallpaper Engine`) and may contain non-ASCII characters, and the last file may be gone at startup (moved, deleted, USB drive unplugged). The path must survive config round-trips and Media Foundation; a missing file gives one message and a normal desktop. Pinned by `config::tests::round_trip_keeps_windows_path_with_spaces_and_non_ascii` (Task 13), `startup::tests::missing_config_file_is_reported_not_played` (Task 15) and the ignored MP4 test that loads from `with space\sample 1080p.mp4` (Task 11).
+
+GIFs with 0/1-centisecond delays or a single frame dropped off this list when multi-monitor came in; they stay pinned by `gif::tests::tiny_delays_are_clamped` and `single_frame_gif_is_static` (Task 8).
 
 ## Facts found while planning
 
@@ -44,6 +46,15 @@
 - Windows 11 24H2 and later changed the desktop tree. `SHELLDLL_DefView` stays a child of `Progman`, the static wallpaper is a `WorkerW` child of `Progman` directly below DefView, and a child of `Progman` must be `WS_EX_LAYERED` to be drawn. Older builds move DefView into a top-level `WorkerW` after `0x052C`, and the wallpaper goes into the next top-level `WorkerW`. Sources: [Astra Desk write-up](https://dev.to/abdelhamid_qaiss_16bb6fd9/how-i-put-a-video-wallpaper-behind-the-windows-11-desktop-icons-and-what-changed-in-24h2-56j0), [HoloDori host audit on 25H2](https://github.com/loliRuriruri/HoloDori/blob/main/docs/WINDOWS_WALLPAPER_HOST_AUDIT.md).
 - Unknown until the spike runs: whether a flip-model HWND swap chain presents correctly into a layered child of `Progman`. Task 4 defines the fallback (DirectComposition swap chain) and the test that picks it.
 - `.agents/` is currently excluded only through `.git/info/exclude`; Task 1 adds it to `.gitignore` so clones and CI agree.
+- Toolchain checked on the owner's machine: `rustc 1.100.1`, `cargo 1.100.1`, active toolchain `stable-x86_64-pc-windows-msvc`, `clippy 0.1.100`, `gh 2.106.1`. `gh` is not logged in, so Task 2 Step 2 will pause for the owner.
+
+## Multi-monitor decisions (made while planning)
+
+- **One child window and one swap chain per monitor**, all on the one D3D11 device. Rejected: one window spanning the virtual screen. On the owner's layout its bounding box is 4800×1800, with a 1920×720 area under the external monitor that no screen shows; it cannot stop drawing on one monitor without partial presents; and it would straddle a 200% and a 100% monitor.
+- **Decode once, draw N times.** GIF: compose and upload the canvas once per frame, then one `Blitter::draw` per monitor. MP4: one `IMFMediaEngine`; when `OnVideoStreamTick` reports a new frame, call `TransferVideoFrame` once per monitor's back buffer with that monitor's placement. The engine copies its current frame each time, so the GPU video processor scales per monitor and the decoder runs once.
+- **`Present(0, 0)` instead of `Present(1, 0)`.** One render thread presents to monitors at 120 Hz and 60 Hz. With sync interval 1, the 60 Hz swap chain would block the thread once its queue fills and drag the 120 Hz panel down with it. In windowed flip mode, sync interval 0 does not tear: DWM shows the newest frame at each monitor's vblank. The waitable timer still sets the pace.
+- **The tick rate uses the fastest drawing monitor's refresh**: `video_tick_interval(cap, max refresh_hz over drawing surfaces)`. GIFs keep pacing from their own frame delays.
+- **Monitor identity** is the GDI device name (`MONITORINFOEXW::szDevice`, e.g. `\\.\DISPLAY1`). A monitor that comes back under a new name is treated as removed and added.
 
 ## File Structure
 
@@ -55,25 +66,25 @@ README.md                       what, build, usage, architecture, limitations, m
 .github/workflows/ci.yml        build, clippy -D warnings, test on windows-latest
 docs/desktop-integration.md     spike findings: layout, attach strategy, surface kind, restore method, gate result
 docs/measurements.md            raw resource numbers per scenario
-scripts/probe-desktop.ps1       screenshot + pixel probe: is the test pattern on the primary monitor only?
+scripts/probe-desktop.ps1       screenshot + pixel probe: is the test pattern on every monitor?
 scripts/measure.ps1             CPU / private working set / GPU Video Decode over N seconds
 examples/gen_samples.rs         writes target/samples/sample.gif and sample-1080p.mp4 (generated, license-free)
 src/main.rs                     windows_subsystem in release; calls napwall::run()
 src/lib.rs                      #![deny(unsafe_code)], module list, diag! macro, run()
-src/app.rs                      UI-thread controller: startup order, event handling, exit sequence (safe)
+src/app.rs                      UI-thread controller: one Wall per monitor, startup order, event handling, exit sequence (safe)
 src/args.rs                     CLI: [--test-pattern] [FILE]
 src/geom.rs                     Rect, Size, to_host_client
 src/fit.rs                      FitMode, NormRect, Placement, place()
 src/pacing.rs                   FpsCap, tick intervals, PlaybackClock
-src/layout.rs                   LayoutAction decision for display/Explorer changes
+src/layout.rs                   LayoutAction, MonitorChange, monitor_changes for display/Explorer changes
 src/pause.rs                    PauseState, PauseReason, status_text()
-src/occlusion.rs                WindowInfo, is_covered, is_fullscreen, notification_state_is_fullscreen
+src/occlusion.rs                WindowInfo, is_covered, Coverage, coverage, is_fullscreen, notification_state_is_fullscreen
 src/config.rs                   Config, load_from, save_to, config_path
 src/startup.rs                  StartupFile, resolve_startup_file
 src/menu.rs                     MenuCommand ids and labels
 src/media/mod.rs                MediaKind, MediaError (user-facing copy), media_kind
 src/media/gif.rs                GifPlayer: prescan, compose, time-based advance
-src/render/mod.rs               render thread: RenderHandle, RenderCmd, RenderEvent, source switching, device recovery
+src/render/mod.rs               render thread: RenderHandle, RenderCmd, RenderEvent, SurfaceId, one source drawn to N surfaces, device recovery
 src/render/pattern.rs           moving-bar test pattern geometry and colors
 src/render/blit.hlsl            textured quad for GIF frames
 src/platform/mod.rs             #[allow(unsafe_code)]; safe wrappers only are pub
@@ -81,7 +92,7 @@ src/platform/com.rs             ComGuard (STA/MTA init)
 src/platform/process.rs         DPI awareness, single instance, console handler, crash handlers
 src/platform/window.rs          WindowHandle, Ui (controller window + loop), UiEvent, WallpaperWindow
 src/platform/desktop.rs         ShellSnapshot, Host, choose_host, find_host, repaint_desktop, emergency_restore
-src/platform/monitor.rs         MonitorInfo, primary_monitor, monitor_for_window
+src/platform/monitor.rs         MonitorInfo, all_monitors, monitor_for_window
 src/platform/wait.rs            Event, WaitTimer, wait()
 src/platform/d3d.rs             Gpu, Surface, BackBuffer, PresentError, Blitter, offscreen helpers
 src/platform/mf.rs              MfRuntime, VideoPlayer, VideoEvent, map_engine_error
@@ -112,8 +123,8 @@ Test-pattern colors (shared by the pattern, the generated samples and the probe)
 
 - [ ] **Step 1: Check the toolchain without installing anything**
 
-Run: `rustc --version; cargo --version; rustup show active-toolchain; gh --version`
-Expected: rustc ≥ 1.85, active toolchain contains `x86_64-pc-windows-msvc`, `gh` prints a version. If any command fails, stop and tell the owner which tool is still missing; do not install it.
+Run: `rustc --version; cargo --version; rustup show active-toolchain; cargo clippy --version; gh --version`
+Expected: rustc 1.85 or newer (1.100.1 was installed when this plan was written; any newer stable is fine), active toolchain `stable-x86_64-pc-windows-msvc`, clippy and `gh` print a version. `rust-version = "1.85"` below is the minimum, not the version to use. If a command fails, stop and tell the owner which tool or component is missing; do not install or update it.
 
 - [ ] **Step 2: Write `Cargo.toml`**
 
@@ -175,9 +186,9 @@ Expected: the repo URL is printed and `master` is pushed.
 Run: `gh run watch --exit-status $(gh run list --limit 1 --json databaseId --jq '.[0].databaseId')`
 Expected: exit code 0. If CI fails, fix it in a new commit, push, and re-run this step before Task 3.
 
-### Task 3: Attach a window behind the icons (solid GDI fill)
+### Task 3: Attach one window per monitor behind the icons (solid GDI fill)
 
-This isolates the attach problem from the swap-chain problem: if the solid fill shows here but Task 4's D3D output doesn't, the swap chain is at fault.
+This isolates the attach problem from the swap-chain problem: if the solid fill shows here but Task 4's D3D output doesn't, the swap chain is at fault. Every monitor gets its own child window from the start, because the owner's mixed-DPI layout is the riskiest part of the attach.
 
 **Files:**
 - Create: `src/geom.rs`, `src/args.rs`, `src/app.rs`, `src/platform/com.rs`, `src/platform/process.rs`, `src/platform/window.rs`, `src/platform/desktop.rs`, `src/platform/monitor.rs`, `scripts/probe-desktop.ps1`
@@ -193,7 +204,8 @@ This isolates the attach problem from the swap-chain problem: if the solid fill 
   - `platform::window::WallpaperWindow`: `create_attached(host: &Host, screen_rect: Rect) -> Result<WallpaperWindow, AttachError>`, `handle(&self) -> WindowHandle`, `show(&self)`, `hide(&self)`, `set_rect(&self, host: &Host, screen_rect: Rect)`, `client_size(&self) -> Size`, `destroy(self)`.
   - `platform::desktop::ShellSnapshot { pub progman: isize, pub defview: Option<isize>, pub defview_parent: Option<isize>, pub workerw_after_host: Option<isize> }`; `Host` enum `Raised { progman: isize, defview: isize }` / `Classic { workerw: isize }` (`Copy, Debug, PartialEq`); `choose_host(&ShellSnapshot) -> Option<Host>`; `find_host() -> Result<Host, AttachError>`; `host_client_origin(&Host) -> (i32, i32)`; `repaint_desktop()`.
   - `platform::desktop::AttachError` enum `NoDesktop`, `Win32(windows::core::Error)`, with `Display` for `NoDesktop`: `Napwall couldn't find the Windows desktop. It will try again when Explorer restarts.`
-  - `platform::monitor::MonitorInfo { pub rect: Rect, pub work: Rect, pub refresh_hz: u32 }`; `primary_monitor() -> MonitorInfo`.
+  - `platform::monitor::MonitorInfo { pub device: String, pub primary: bool, pub rect: Rect, pub work: Rect, pub refresh_hz: u32 }` (`Clone, Debug, PartialEq, Eq`; plain data, constructible in pure tests); `all_monitors() -> Vec<MonitorInfo>`, sorted by `(rect.left, rect.top)` so the order is stable.
+  - App-internal (in `app.rs`, not exported): `struct Wall { monitor: MonitorInfo, window: WallpaperWindow }` and `walls: Vec<Wall>`, one per entry of `all_monitors()`. Task 4 adds `id: SurfaceId`; Task 17 adds `drawing: bool`.
   - `platform::com::ComGuard`: `init_sta() -> windows::core::Result<ComGuard>`, `init_mta() -> ...`; `Drop` calls `CoUninitialize`.
   - `platform::process`: `set_dpi_awareness()`, `install_console_handler(controller: WindowHandle)`, `signal_cleanup_done()`.
 
@@ -202,8 +214,10 @@ This isolates the attach problem from the swap-chain problem: if the solid fill 
 ```rust
 // src/geom.rs
 #[test]
-fn primary_monitor_maps_into_progman_client_on_owner_layout() {
-    // Laptop panel 2880x1800 at x=-2880, external primary 1920x1080 at the origin.
+fn every_monitor_maps_into_progman_client_on_owner_layout() {
+    // Laptop panel 2880x1800 (200%) at x=-2880, external primary 1920x1080 at the origin.
+    // Progman spans the virtual screen, so its client origin is (-2880, 0).
+    assert_eq!(to_host_client(Rect::new(-2880, 0, 0, 1800), (-2880, 0)), Rect::new(0, 0, 2880, 1800));
     assert_eq!(to_host_client(Rect::new(0, 0, 1920, 1080), (-2880, 0)), Rect::new(2880, 0, 4800, 1080));
 }
 #[test]
@@ -274,14 +288,14 @@ Expected: compile errors for the missing items.
 - `host_client_origin`: `ClientToScreen` of (0,0) on the parent (`progman` or `workerw`).
 - `WallpaperWindow::create_attached`: register class `NapwallWallpaper` once (no background brush). `CreateWindowExW` with style `WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN` (not visible), ex-style `WS_EX_NOACTIVATE`, parent = `progman` (Raised) or `workerw` (Classic), rect = `to_host_client(screen_rect, host_client_origin(host))`. Raised: add `WS_EX_LAYERED` and call `SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)`, then `SetWindowPos(hwnd, defview, x, y, w, h, SWP_NOACTIVATE)` so it sits directly below DefView. Classic: `SetWindowPos(hwnd, HWND_TOP, ..., SWP_NOACTIVATE)`. `show()` = `SetWindowPos(.., SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER)`. Window proc: `WM_MOUSEACTIVATE` → `MA_NOACTIVATE`; `WM_NCHITTEST` → `HTTRANSPARENT`; `WM_ERASEBKGND` → 1; `WM_PAINT` → fill the client rect with RGB(0x20, 0x40, 0xA0) via `FillRect` (Task 4 replaces this with `ValidateRect`); `WM_DESTROY` → if `destroy()` did not start it, `PostMessageW(controller, WM_APP_WALLPAPER_DESTROYED)`.
 - `Ui::create`: class `NapwallController`, `WS_POPUP`, ex-style `WS_EX_TOOLWINDOW`, never shown. It must be top-level (not `HWND_MESSAGE`) because `TaskbarCreated` and `WM_DISPLAYCHANGE` are broadcasts that message-only windows never get. Store the handle in a `static CONTROLLER: AtomicIsize`. The wndproc turns messages into `UiEvent`s and pushes them onto a queue; `run` dispatches the queue with a re-entrancy guard, so an event that arrives while a modal dialog or menu runs inside `handler` is handled after `handler` returns (no aliasing `&mut`). `WM_CLOSE` → `UiEvent::Close`. `quit()` = `PostQuitMessage(0)`.
-- `primary_monitor`: `MonitorFromPoint((0,0), MONITOR_DEFAULTTOPRIMARY)`, `GetMonitorInfoW` with `MONITORINFOEXW` for `rect`/`work`, `EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS).dmDisplayFrequency` for `refresh_hz`.
-- `set_dpi_awareness`: `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`; must run before any window is created or any monitor is queried.
+- `all_monitors`: `EnumDisplayMonitors(None, None, ..)`; per `HMONITOR`, `GetMonitorInfoW` with `MONITORINFOEXW` for `device` (`szDevice`), `primary` (`MONITORINFOF_PRIMARY`), `rect`, `work`; `EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS).dmDisplayFrequency` for `refresh_hz`. Rects are physical pixels because of the DPI awareness below. An empty result is valid (no monitors) and creates no windows.
+- `set_dpi_awareness`: `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`; must run before any window is created or any monitor is queried. Without it, the 200% laptop panel reports 1440×900 and its window covers a quarter of the screen.
 - `install_console_handler`: `SetConsoleCtrlHandler`; the handler posts `WM_CLOSE` to `CONTROLLER`, waits up to 4000 ms on a manual-reset event that `signal_cleanup_done()` sets, and returns TRUE (covers Ctrl+C and closing the console window).
 - `repaint_desktop`: `RedrawWindow(progman, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW)` and the same on every top-level `WorkerW`.
 
 - [ ] **Step 5: Wire `app::run()` for the spike**
 
-Order: `set_dpi_awareness`; `ComGuard::init_sta`; `parse_args(std::env::args_os())`; without `--test-pattern`, `diag!("nothing to play; pass --test-pattern")` and return 0; `Ui::create`; `install_console_handler(ui.handle())`; `find_host` (error → `diag!` it, return 1); `WallpaperWindow::create_attached(&host, primary_monitor().rect)`; `show()`; `ui.run(...)` where `Close` → `wallpaper.destroy()`, `repaint_desktop()`, `Ui::quit()`. After the loop: `signal_cleanup_done()`, return 0.
+Order: `set_dpi_awareness`; `ComGuard::init_sta`; `parse_args(std::env::args_os())`; without `--test-pattern`, `diag!("nothing to play; pass --test-pattern")` and return 0; `Ui::create`; `install_console_handler(ui.handle())`; `find_host` (error → `diag!` it, return 1); for each `m` in `all_monitors()`: `WallpaperWindow::create_attached(&host, m.rect)`, `show()`, push a `Wall` (`diag!` each monitor's device, rect and the window's `client_size()`, which must equal the monitor's physical size). A monitor whose window fails to create is `diag!`ged and skipped; the others still attach. `ui.run(...)` where `Close` → destroy every wall's window, `repaint_desktop()`, `Ui::quit()`. After the loop: `signal_cleanup_done()`, return 0.
 
 - [ ] **Step 6: Write `scripts/probe-desktop.ps1`**
 
@@ -291,7 +305,7 @@ Parameters: `-Label <string>` (default `probe`), `-Expect pattern|normal`. Behav
 3. Save a 50%-scaled screenshot of the virtual screen to `target/probe/<Label>.png`.
 4. Count top-level windows of processes named `napwall` that are visible and lack `WS_EX_TOOLWINDOW` (`alt_tab_candidates`).
 5. Print one JSON object: per screen `device`, `primary`, `kept_points`, `pattern_ratio`; plus `alt_tab_candidates` and `screenshot`.
-6. Exit code: `2` (inconclusive) if a screen it needs has no kept points; for `-Expect pattern`, `0` when the primary's `pattern_ratio` ≥ 0.6, every other screen's ratio ≤ 0.05 and `alt_tab_candidates` = 0, else `1`; for `-Expect normal`, `0` when every screen's ratio ≤ 0.05, else `1`.
+6. Exit code: `2` (inconclusive) if any screen has no kept points; for `-Expect pattern`, `0` when every screen's `pattern_ratio` ≥ 0.6 and `alt_tab_candidates` = 0, else `1`; for `-Expect normal`, `0` when every screen's ratio ≤ 0.05, else `1`. A window that covers only a quarter of the 200% panel gives that screen a ratio near 0.25, so it fails.
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
@@ -301,18 +315,18 @@ Expected: 11 tests pass; clippy clean.
 - [ ] **Step 8: Check it on the real desktop**
 
 Run (background): `cargo run -- --test-pattern`. Wait 3 s. Run: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\probe-desktop.ps1 -Label t3-running -Expect pattern`. Then `taskkill /im napwall.exe`, wait 2 s, run the probe with `-Label t3-exited -Expect normal`. Open both PNGs with the file reader and look at them.
-Expected: exit codes 0 and 0; the first PNG shows the blue fill behind the icons on the primary monitor only, the second shows the normal wallpaper. Exit code 2 means the desktop was hidden by windows: say so and rely on the screenshots.
+Expected: exit codes 0 and 0; the first PNG shows the blue fill behind the icons on both monitors, each filled edge to edge, and the second shows the normal wallpaper on both. Exit code 2 means a desktop was hidden by windows: say so and rely on the screenshots.
 If the fill is missing on the Raised layout, apply this fallback and re-run the step: add `Host::RaisedWorkerW { workerw: isize }` for the `WorkerW` child of `Progman` (`FindWindowExW(progman, None, "WorkerW", None)`), parent the window to it without `WS_EX_LAYERED`, `HWND_TOP` inside it, and return it from `choose_host` when the snapshot has that child (add the field `progman_child_workerw: Option<isize>` and a test for it). Record which strategy worked for Task 6.
 
 - [ ] **Step 9: Commit**
 
 ```powershell
 git add src scripts
-git commit -m "Spike: attach a solid window behind the desktop icons"
+git commit -m "Spike: attach a solid window per monitor behind the desktop icons"
 git push
 ```
 
-### Task 4: D3D11 swap chain, render thread, moving test pattern
+### Task 4: D3D11 swap chain per monitor, render thread, moving test pattern
 
 **Files:**
 - Create: `src/pacing.rs`, `src/render/mod.rs`, `src/render/pattern.rs`, `src/platform/d3d.rs`, `src/platform/wait.rs`
@@ -325,9 +339,10 @@ git push
   - `render::pattern::{PATTERN_BG: [u8; 3] = [0x20, 0x40, 0xA0], PATTERN_BAR: [u8; 3] = [0xFF, 0x00, 0xFF], bar_rect(size: Size, elapsed: Duration) -> Rect}`.
   - `platform::d3d::Gpu::create() -> Result<Gpu, windows::core::Error>`; `Surface::new(gpu: &Gpu, hwnd: WindowHandle, size: Size) -> windows::core::Result<Surface>`, `resize(&mut self, gpu: &Gpu, size: Size) -> windows::core::Result<()>`, `size(&self) -> Size`, `back_buffer(&self) -> windows::core::Result<BackBuffer>`, `present(&self) -> Result<(), PresentError>`; `Gpu::draw_pattern(&self, target: &BackBuffer, bg: [u8; 3], bar: Rect, bar_color: [u8; 3])`; `PresentError` enum `DeviceLost, SurfaceGone, Other(HRESULT)` (`Debug, PartialEq`); `classify_present_error(hr: HRESULT) -> PresentError`.
   - `platform::wait::{Event (new_auto, set), WaitTimer (new, arm(Duration), cancel), Woke { Command, Timer }, wait(cmd: &Event, timer: &WaitTimer) -> Woke}`; `Event` and `WaitTimer` are `Send + Sync`.
-  - `render::RenderCmd` enum: `AttachSurface { hwnd: WindowHandle, size: Size, refresh_hz: u32 }`, `Resize { size: Size, refresh_hz: u32 }`, `DetachSurface { ack: std::sync::mpsc::SyncSender<()> }`, `TestPattern`, `Play`, `Pause`, `SetFpsCap(FpsCap)`, `Shutdown`. Later tasks add variants.
-  - `render::RenderEvent` enum: `FramePresented`, `SurfaceLost`. Later tasks add variants.
-  - `render::RenderHandle`: `spawn(notify: WindowHandle) -> std::io::Result<RenderHandle>`, `send(&self, cmd: RenderCmd)`, `detach_surface(&self)` (sends `DetachSurface`, waits ≤ 500 ms for the ack), `drain_events(&self) -> Vec<RenderEvent>`, `shutdown(self)` (sends `Shutdown`, joins).
+  - `render::SurfaceId(pub u32)` (`Copy, Debug, PartialEq, Eq, Hash`); the app assigns ids from a counter that never reuses a value, one per `Wall`.
+  - `render::RenderCmd` enum: `AttachSurface { id: SurfaceId, hwnd: WindowHandle, size: Size, refresh_hz: u32 }`, `Resize { id: SurfaceId, size: Size, refresh_hz: u32 }`, `DetachSurface { id: SurfaceId, ack: std::sync::mpsc::SyncSender<()> }`, `DetachAll { ack: std::sync::mpsc::SyncSender<()> }`, `TestPattern`, `Play`, `Pause`, `SetFpsCap(FpsCap)`, `Shutdown`. Commands naming an unknown id are ignored. Later tasks add variants.
+  - `render::RenderEvent` enum: `FramePresented(SurfaceId)` (first present on that surface), `SurfaceLost(SurfaceId)`. Later tasks add variants.
+  - `render::RenderHandle`: `spawn(notify: WindowHandle) -> std::io::Result<RenderHandle>`, `send(&self, cmd: RenderCmd)`, `detach_surface(&self, id: SurfaceId)` and `detach_all(&self)` (send `DetachSurface`/`DetachAll`, wait ≤ 500 ms for the ack), `drain_events(&self) -> Vec<RenderEvent>`, `shutdown(self)` (sends `Shutdown`, joins).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -410,7 +425,7 @@ Expected: compile errors for the missing items.
 - [ ] **Step 4: Implement the GPU and wait wrappers**
 
 - `Gpu::create`: `D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, ..., D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0])`; keep `ID3D11Device` and `ID3D11DeviceContext1` (needed for `ClearView`); call `ID3D10Multithread::SetMultithreadProtected(true)` (required for sharing with Media Foundation in Task 11).
-- `Surface::new`: factory from device → `IDXGIDevice` → adapter → `IDXGIFactory2`; `CreateSwapChainForHwnd` with `DXGI_FORMAT_B8G8R8A8_UNORM`, 1 sample, `DXGI_USAGE_RENDER_TARGET_OUTPUT`, `BufferCount 2`, `DXGI_SCALING_STRETCH`, `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_ALPHA_MODE_IGNORE`; then `MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)`. `present` = `Present(1, 0)` mapped through `classify_present_error`. `resize` = `ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)` with no back-buffer references alive.
+- `Surface::new`: factory from device → `IDXGIDevice` → adapter → `IDXGIFactory2`; `CreateSwapChainForHwnd` with `DXGI_FORMAT_B8G8R8A8_UNORM`, 1 sample, `DXGI_USAGE_RENDER_TARGET_OUTPUT`, `BufferCount 2`, `DXGI_SCALING_STRETCH`, `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_ALPHA_MODE_IGNORE`; then `MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)`. `present` = `Present(0, 0)` mapped through `classify_present_error` (sync interval 0, so a 60 Hz monitor never blocks the thread that also feeds the 120 Hz panel; see "Multi-monitor decisions"). `resize` = `ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0)` with no back-buffer references alive.
 - `classify_present_error`: `DXGI_ERROR_DEVICE_REMOVED | DEVICE_RESET | DEVICE_HUNG | DRIVER_INTERNAL_ERROR` → `DeviceLost`; `DXGI_ERROR_INVALID_CALL` → `SurfaceGone`; anything else → `Other(hr)`.
 - `draw_pattern`: create an RTV on the back buffer, `ClearRenderTargetView(bg)`, `ClearView(rtv, bar_color, [bar])`.
 - `WaitTimer::new`: `CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)`; `arm(d)` = one-shot `SetWaitableTimer` with a relative due time of −(d in 100 ns units) and period 0; `cancel` = `CancelWaitableTimer`. `wait` = `WaitForMultipleObjects([cmd, timer], false, INFINITE)`.
@@ -419,15 +434,16 @@ Expected: compile errors for the missing items.
 
 `RenderHandle::spawn` starts a thread that calls `ComGuard::init_mta` and `Gpu::create`, then loops:
 1. `wait(&cmd_event, &timer)`.
-2. On `Command`, drain the `mpsc` channel: `AttachSurface` creates the `Surface`, draws the current source once and pushes `FramePresented`; `Resize` resizes and redraws once (also while paused); `DetachSurface` drops the surface and sends the ack; `TestPattern` makes the pattern the current source and resets the clock; `Play`/`Pause` set `playing` and resume/pause the clock; `SetFpsCap` stores the cap; `Shutdown` drops everything and returns.
-3. On `Timer`, draw the next pattern frame from `bar_rect(surface.size(), clock.elapsed(now))` and present.
-4. Re-arm: if `playing` and a surface and a ticking source exist, `next = max(prev_deadline + interval, now)` with `interval = video_tick_interval(cap, refresh_hz)`, arm `next − now`; otherwise `cancel()`. A paused or idle thread therefore blocks on the command event only.
-5. On a present error: `DeviceLost` → drop surface and GPU, `Gpu::create`, `Surface::new` on the same hwnd and size, redraw (`diag!` it); `SurfaceGone` → drop the surface, cancel the timer, push `SurfaceLost`.
+The thread holds `surfaces: Vec<(SurfaceId, SurfaceSlot)>` where `SurfaceSlot { surface: Surface, hwnd: WindowHandle, refresh_hz: u32, drawing: bool }` (`drawing` starts `true`; Task 17 toggles it), plus exactly one current source and one `PlaybackClock` shared by all surfaces.
+2. On `Command`, drain the `mpsc` channel: `AttachSurface` creates that `Surface`, draws the current source on it once and pushes `FramePresented(id)`; `Resize` resizes that surface and redraws it once (also while paused); `DetachSurface` drops that surface, `DetachAll` drops every surface, and both send the ack; `TestPattern` makes the pattern the current source and resets the clock; `Play`/`Pause` set `playing` and resume/pause the clock; `SetFpsCap` stores the cap; `Shutdown` drops everything and returns.
+3. On `Timer`, take `elapsed = clock.elapsed(now)` once, then for each drawing surface draw the pattern frame from `bar_rect(surface.size(), elapsed)` and present. Each monitor sweeps its own width in the same 4 s.
+4. Re-arm: if `playing`, a ticking source exists and at least one surface is drawing, `next = max(prev_deadline + interval, now)` with `interval = video_tick_interval(cap, max refresh_hz over drawing surfaces)`, arm `next − now`; otherwise `cancel()`. A paused, idle or surface-less thread therefore blocks on the command event only.
+5. On a present error: `DeviceLost` → drop every surface and the GPU, `Gpu::create`, `Surface::new` again for every slot on its same hwnd and size, redraw all (`diag!` it); `SurfaceGone` → drop only that surface, push `SurfaceLost(id)`, and re-arm by rule 4 (other monitors keep playing).
 Events go into an `Arc<Mutex<VecDeque<RenderEvent>>>` and each push calls `post_render_notification(notify)`.
 
 - [ ] **Step 6: Wire `app::run()`**
 
-After creating the (hidden) wallpaper window: `RenderHandle::spawn(ui.handle())`, send `AttachSurface { hwnd, size: window.client_size(), refresh_hz: monitor.refresh_hz }`, `TestPattern`, `Play`. On `UiEvent::Render`, drain events: `FramePresented` → `window.show()` (the window only appears once it has a real frame, so no black flash). `Close` → `render.shutdown()`, then `window.destroy()`, `repaint_desktop()`, `Ui::quit()` (swap chain released before its window goes away).
+`RenderHandle::spawn(ui.handle())`. Create the walls hidden (drop Task 3's immediate `show()`), give each a fresh `SurfaceId`, and send `AttachSurface { id, hwnd, size: window.client_size(), refresh_hz: monitor.refresh_hz }` per wall; then `TestPattern`, `Play`. On `UiEvent::Render`, drain events: `FramePresented(id)` → show that wall's window (each window appears only once it has a real frame, so no black flash); `SurfaceLost(id)` → `diag!` for now (Task 5 handles it). `Close` → `render.shutdown()`, then destroy every window, `repaint_desktop()`, `Ui::quit()` (swap chains released before their windows go away).
 
 - [ ] **Step 7: Run the tests to verify they pass**
 
@@ -437,14 +453,14 @@ Expected: 11 tests pass; clippy clean.
 - [ ] **Step 8: Check it on the real desktop, and pick the surface kind**
 
 Run the same sequence as Task 3 Step 8 with labels `t4-running` / `t4-exited`.
-Expected: exit codes 0/0 and the PNG shows the blue background with a magenta bar on the primary monitor.
+Expected: exit codes 0/0 and the PNG shows the blue background with a magenta bar on both monitors. The `diag!` output of the running instance shows one `AttachSurface` per monitor and no `DeviceLost`/`SurfaceGone` lines. Probe twice 1 s apart with labels `t4-a`/`t4-b`: the bar sits at a different x on each monitor in the two PNGs (both monitors are updating).
 If Task 3's fill showed but this pattern does not (flip-model presentation into the layered child failed), switch `Surface::new` to a DirectComposition swap chain and re-run this step: `CreateSwapChainForComposition` with the same description but `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`; `DCompositionCreateDevice(&dxgi_device)`; `CreateTargetForHwnd(hwnd, true)`; `CreateVisual`; `visual.SetContent(&swap_chain)`; `target.SetRoot(&visual)`; `Commit()`. Keep device, target and visual alive inside `Surface`; `resize` calls `Commit()` after `ResizeBuffers`. Record which kind worked for Task 6.
 
 - [ ] **Step 9: Commit**
 
 ```powershell
 git add src
-git commit -m "Spike: D3D11 moving test pattern on a render thread"
+git commit -m "Spike: D3D11 moving test pattern on every monitor from one render thread"
 git push
 ```
 
@@ -455,9 +471,10 @@ git push
 - Modify: `src/platform/window.rs`, `src/platform/desktop.rs`, `src/platform/process.rs`, `src/app.rs`, `src/lib.rs`
 
 **Interfaces:**
-- Consumes: `find_host`, `WallpaperWindow`, `RenderHandle`, `repaint_desktop`.
+- Consumes: `find_host`, `WallpaperWindow`, `all_monitors`, `MonitorInfo`, `RenderHandle`, `SurfaceId`, `repaint_desktop`.
 - Produces:
-  - `layout::LayoutAction` enum `Reposition, Reattach` (`Debug, PartialEq`); `layout::layout_action(host_valid: bool, window_alive: bool) -> LayoutAction`.
+  - `layout::LayoutAction` enum `Reposition, Reattach` (`Debug, PartialEq`); `layout::layout_action(host_valid: bool, windows_alive: bool) -> LayoutAction` (`windows_alive` = every wall's window `is_alive()`).
+  - `layout::MonitorChange` enum `Added(String)`, `Removed(String)`, `Resized(String)` (device names; `Debug, PartialEq`); `layout::monitor_changes(attached: &[MonitorInfo], current: &[MonitorInfo]) -> Vec<MonitorChange>`: matched by `device`; `Removed` for each attached device not in `current` (in `attached` order), then `Added` for each current device not attached (in `current` order), then `Resized` for each device in both whose `rect` or `refresh_hz` differs (in `current` order). A change in `work` or `primary` alone produces nothing.
   - `platform::desktop::host_is_valid(host: &Host) -> bool` (all handles `IsWindow`, and DefView's parent unchanged); `platform::desktop::emergency_restore()`.
   - `platform::process::single_instance() -> Option<InstanceGuard>`; `platform::process::install_crash_handlers()`; `platform::process::install_panic_hook(restore: fn())`.
   - `UiEvent::TaskbarCreated`, `WallpaperDestroyed`, `LayoutChanged`, `EndSession` are now produced.
@@ -475,6 +492,55 @@ fn dead_host_or_dead_window_reattaches() {
     assert_eq!(layout_action(false, true), LayoutAction::Reattach);
     assert_eq!(layout_action(true, false), LayoutAction::Reattach);
     assert_eq!(layout_action(false, false), LayoutAction::Reattach);
+}
+fn mon(device: &str, rect: Rect, hz: u32) -> MonitorInfo {
+    MonitorInfo { device: device.into(), primary: rect.left == 0 && rect.top == 0, rect, work: rect, refresh_hz: hz }
+}
+fn laptop() -> MonitorInfo { mon(r"\\.\DISPLAY1", Rect::new(-2880, 0, 0, 1800), 120) }
+fn external() -> MonitorInfo { mon(r"\\.\DISPLAY2", Rect::new(0, 0, 1920, 1080), 60) }
+#[test]
+fn owner_layout_unchanged_gives_no_changes() {
+    assert_eq!(monitor_changes(&[laptop(), external()], &[laptop(), external()]), vec![]);
+}
+#[test]
+fn work_area_change_alone_gives_no_changes() {
+    let mut e = external();
+    e.work = Rect::new(0, 0, 1920, 1032);
+    assert_eq!(monitor_changes(&[laptop(), external()], &[laptop(), e]), vec![]);
+}
+#[test]
+fn unplugged_monitor_is_removed() {
+    // External unplugged: the laptop panel becomes primary at the origin.
+    let alone = mon(r"\\.\DISPLAY1", Rect::new(0, 0, 2880, 1800), 120);
+    assert_eq!(
+        monitor_changes(&[laptop(), external()], &[alone]),
+        vec![MonitorChange::Removed(r"\\.\DISPLAY2".into()), MonitorChange::Resized(r"\\.\DISPLAY1".into())]
+    );
+}
+#[test]
+fn replugged_monitor_is_added() {
+    let alone = mon(r"\\.\DISPLAY1", Rect::new(0, 0, 2880, 1800), 120);
+    assert_eq!(
+        monitor_changes(&[alone], &[laptop(), external()]),
+        vec![MonitorChange::Added(r"\\.\DISPLAY2".into()), MonitorChange::Resized(r"\\.\DISPLAY1".into())]
+    );
+}
+#[test]
+fn same_device_with_new_rect_is_resized() {
+    let e = mon(r"\\.\DISPLAY2", Rect::new(0, 0, 2560, 1440), 60);
+    assert_eq!(monitor_changes(&[laptop(), external()], &[laptop(), e]), vec![MonitorChange::Resized(r"\\.\DISPLAY2".into())]);
+}
+#[test]
+fn refresh_change_is_resized() {
+    let l = mon(r"\\.\DISPLAY1", Rect::new(-2880, 0, 0, 1800), 60);
+    assert_eq!(monitor_changes(&[laptop(), external()], &[l, external()]), vec![MonitorChange::Resized(r"\\.\DISPLAY1".into())]);
+}
+#[test]
+fn no_monitors_removes_every_window() {
+    assert_eq!(
+        monitor_changes(&[laptop(), external()], &[]),
+        vec![MonitorChange::Removed(r"\\.\DISPLAY1".into()), MonitorChange::Removed(r"\\.\DISPLAY2".into())]
+    );
 }
 
 // src/platform/process.rs
@@ -496,17 +562,17 @@ Expected: compile errors for the missing items.
 
 - [ ] **Step 3: Implement**
 
-- `layout_action`: `Reposition` only when both are true.
+- `layout_action`: `Reposition` only when both are true. `monitor_changes` as specified under Interfaces.
 - `install_panic_hook(restore)`: chain to the previous hook; call `restore()` first. `install_crash_handlers()` = `install_panic_hook(desktop::emergency_restore)` plus `SetUnhandledExceptionFilter` whose filter calls `emergency_restore()` and returns `EXCEPTION_CONTINUE_SEARCH`. With `panic = "abort"` in release, the process then ends and Windows destroys the window.
-- `emergency_restore`: read `static WALLPAPER_HWND: AtomicIsize` (set by `create_attached`, cleared by `destroy`), `ShowWindowAsync(hwnd, SW_HIDE)` (safe from any thread), then `repaint_desktop()`.
+- `emergency_restore`: no shared state, so it is safe from a panicking thread or the exception filter. `EnumWindows` over top-level `Progman` and `WorkerW` windows, and for each `EnumChildWindows` (it recurses, so the `RaisedWorkerW` fallback is covered); every descendant with class `NapwallWallpaper` whose `GetWindowThreadProcessId` is this process gets `ShowWindowAsync(hwnd, SW_HIDE)`. Then `repaint_desktop()`.
 - `single_instance`: `CreateMutexW(None, true, "Local\\Napwall.SingleInstance")`; `ERROR_ALREADY_EXISTS` → `None`. `app::run` returns 0 silently in that case.
 - Controller window: `RegisterWindowMessageW("TaskbarCreated")` → `UiEvent::TaskbarCreated`; `WM_APP_WALLPAPER_DESTROYED` → `WallpaperDestroyed`; `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_SETTINGCHANGE` with `wParam` `SPI_SETWORKAREA` or `SPI_SETDESKWALLPAPER` → `SetTimer(controller, 1, 300, None)` (re-arming restarts the debounce); `WM_TIMER` id 1 → `KillTimer`, then `LayoutChanged`. This one-shot timer only exists after a display event, so it is no polling. `WM_QUERYENDSESSION` → return TRUE; `WM_ENDSESSION` with `wParam` TRUE → `EndSession`.
-- `app.rs`: hold `host: Option<Host>` and `window: Option<WallpaperWindow>`. Startup now runs `single_instance`, `set_dpi_awareness`, `install_crash_handlers`, then `repaint_desktop()` before `find_host` (cleans a stale frame left by a hard kill). `fn reattach()`: `render.detach_surface()`; destroy the old window if alive; `repaint_desktop()`; `find_host()` (error → `diag!`, stay detached until the next `TaskbarCreated`); create the window on `primary_monitor().rect`; send `AttachSurface` (the window shows on `FramePresented`). `TaskbarCreated` → `reattach()`. `WallpaperDestroyed` and `RenderEvent::SurfaceLost` → `render.detach_surface()`, `window = None` (wait for `TaskbarCreated`). `LayoutChanged` → `layout_action(host_is_valid(&host), window alive)`: `Reposition` → `window.set_rect(&host, primary.rect)` and `Resize { size, refresh_hz }`; `Reattach` → `reattach()`. `EndSession` runs the same exit sequence as `Close` synchronously.
+- `app.rs`: hold `host: Option<Host>` and `walls: Vec<Wall>`. Startup now runs `single_instance`, `set_dpi_awareness`, `install_crash_handlers`, then `repaint_desktop()` before `find_host` (cleans a stale frame left by a hard kill). `fn add_wall(m: MonitorInfo)`: create the hidden window on `m.rect`, new `SurfaceId`, send `AttachSurface` (the window shows on `FramePresented(id)`), push the `Wall`; a creation error is `diag!`ged and that monitor is skipped. `fn reattach()`: `render.detach_all()`; destroy every live window and clear `walls`; `repaint_desktop()`; `find_host()` (error → `diag!`, stay detached until the next `TaskbarCreated`); `add_wall` for each of `all_monitors()`. `TaskbarCreated` → `reattach()`. `WallpaperDestroyed` (idempotent; Explorer dying destroys every window and posts one per window) → `render.detach_all()`, clear `walls` (wait for `TaskbarCreated`). `RenderEvent::SurfaceLost(id)` → `render.detach_surface(id)`, destroy and drop that wall only. `LayoutChanged` → `layout_action(host_is_valid(&host), every window alive)`: `Reattach` → `reattach()`; `Reposition` → `current = all_monitors()`, then for each `monitor_changes(&attached, &current)`: `Removed(d)` → `detach_surface(id)`, destroy and drop that wall; `Added(d)` → `add_wall`; `Resized(d)` → send `Resize { id, size, refresh_hz }` after the `set_rect` below. Finally, for every remaining wall store its new `MonitorInfo` (work areas change with scaling) and call `window.set_rect(&host, m.rect)`, because Progman's client origin moves when a monitor left of or above the primary comes or goes. With zero monitors `walls` ends empty and the render thread has no surface, so its timer stays cancelled. `EndSession` runs the same exit sequence as `Close` synchronously.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --lib; cargo clippy --all-targets -- -D warnings`
-Expected: all tests pass (25 so far); clippy clean.
+Expected: all tests pass (32 so far); clippy clean.
 
 - [ ] **Step 5: Check the non-disruptive cases**
 
@@ -517,7 +583,7 @@ Expected: probes exit 0/0; the second instance exits with code 0 within 2 s and 
 
 ```powershell
 git add src
-git commit -m "Spike: re-attach on Explorer restart and display changes, restore on crash and logoff"
+git commit -m "Spike: follow monitor hot-plug and Explorer restarts, restore on crash and logoff"
 git push
 ```
 
@@ -533,7 +599,7 @@ Expected: all pass.
 
 - [ ] **Step 2: Write `docs/desktop-integration.md`**
 
-Sections, filled from what Tasks 3–5 actually showed: "Tested on" (Windows build from `Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'` CurrentBuild/UBR), "Desktop layout seen" (Raised or Classic, from the `diag!` output), "Attach strategy used" (layered child of Progman below DefView, or the `RaisedWorkerW` fallback, or Classic WorkerW), "Swap chain kind" (HWND flip-model or DirectComposition), "Restore on exit" (whether `repaint_desktop` alone left a clean desktop), "Other monitors" (whether they keep the normal wallpaper), "Known gaps". This file is part of the portfolio documentation; write it for a reader who has not seen this plan.
+Sections, filled from what Tasks 3–5 actually showed: "Tested on" (Windows build from `Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'` CurrentBuild/UBR), "Desktop layout seen" (Raised or Classic, from the `diag!` output), "Attach strategy used" (layered child of Progman below DefView, or the `RaisedWorkerW` fallback, or Classic WorkerW), "Swap chain kind" (HWND flip-model or DirectComposition), "Restore on exit" (whether `repaint_desktop` alone left a clean desktop on every monitor), "Monitors" (one window and swap chain per monitor; the layout tested, with each monitor's device, rect, scaling and refresh; whether the 200% panel's window was exactly its physical size; what hot-plug did), "Known gaps". This file is part of the portfolio documentation; write it for a reader who has not seen this plan.
 
 - [ ] **Step 3: Commit**
 
@@ -546,19 +612,19 @@ git push
 - [ ] **Step 4: STOP — hand the checklist to the owner and wait**
 
 Tell the owner to run, in a terminal in the repo: `cargo run -- --test-pattern`, then go through this list and report pass/fail per item:
-1. A blue background with a moving magenta bar fills the primary (external) monitor behind the icons. The laptop panel shows the normal wallpaper, not black and not frozen.
+1. A blue background with a moving magenta bar fills both the external monitor and the laptop panel behind the icons, each edge to edge: no strip of normal wallpaper, no black area, the panel not filled only in one corner. The bar moves on both.
 2. Desktop icons can be clicked, double-clicked and dragged.
 3. Right-clicking the desktop opens the normal menu.
 4. Nothing named Napwall appears in Alt-Tab or on the taskbar, and clicking the desktop doesn't change the bar.
-5. Task Manager → Windows Explorer → Restart: the bar comes back within a few seconds and the desktop works.
-6. Unplug the external monitor: the bar moves to the laptop panel (now primary), nothing goes black. Plug it back: the bar returns to the external monitor.
-7. Change display scaling on each monitor (e.g. 100% ↔ 125%, 200% ↔ 175%) and change the resolution once: the bar still fills the primary monitor exactly.
-8. Change the Windows wallpaper in Settings → Personalization: the bar stays visible.
+5. Task Manager → Windows Explorer → Restart: the bar comes back on both monitors within a few seconds and the desktop works.
+6. Unplug the external monitor: the laptop panel keeps the bar, filled exactly, nothing goes black. Plug it back: the external monitor gets the bar again within a few seconds and the laptop panel still has it. If you use the laptop with the lid closed while docked, close the lid (external keeps the bar) and open it (the panel gets the bar back).
+7. Change display scaling on each monitor (e.g. 100% ↔ 125% on the external, 200% ↔ 175% on the panel) and change the resolution of one monitor once: the bar still fills both monitors exactly.
+8. Change the Windows wallpaper in Settings → Personalization: the bar stays visible on both monitors.
 9. Press Ctrl+C in the terminal: every monitor shows the normal wallpaper, no frozen bar. Start it again and close the terminal window instead: same result.
-10. Start it again, then Task Manager → End task on napwall.exe: a frozen frame may stay (accepted). Start it again: the stale frame is gone; Ctrl+C leaves a clean desktop.
-11. With it running, start a second copy: the second one exits on its own and only one bar is drawn.
+10. Start it again, then Task Manager → End task on napwall.exe: a frozen frame may stay (accepted). Start it again: the stale frame is gone on both monitors; Ctrl+C leaves a clean desktop.
+11. With it running, start a second copy: the second one exits on its own and each monitor still shows exactly one bar.
 
-Do not start Task 7 until the owner explicitly says the gate passed. For any failed item: fix it in the Milestone 0 files, re-run the matching verification step, update `docs/desktop-integration.md`, push, and hand the owner the failed items again. If item 1's "laptop panel keeps the normal wallpaper" can't be met without drawing on every monitor, stop and ask the owner, because drawing on every monitor changes Tasks 9 and 11.
+Do not start Task 7 until the owner explicitly says the gate passed. For any failed item: fix it in the Milestone 0 files, re-run the matching verification step, update `docs/desktop-integration.md`, push, and hand the owner the failed items again.
 
 - [ ] **Step 5: Record the result**
 
@@ -584,7 +650,7 @@ Tasks 7–20 build on the attach strategy and surface kind recorded in `docs/des
 
 **Interfaces:**
 - Consumes: `geom::{Rect, Size}`.
-- Produces: `fit::FitMode` enum `Fill, Fit, Stretch, Center` (`Copy, Debug, Default = Fill, PartialEq, Eq`); `fit::NormRect { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }` (same field names as `MFVideoNormalizedRect`); `fit::Placement { pub src: NormRect, pub dst: Rect }` (dst in target pixels, (0,0) = target top-left); `fit::place(src: Size, target: Size, mode: FitMode) -> Option<Placement>` (`None` if any dimension is 0).
+- Produces: `fit::FitMode` enum `Fill, Fit, Stretch, Center` (`Copy, Debug, Default = Fill, PartialEq, Eq`); `fit::NormRect { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }` (same field names as `MFVideoNormalizedRect`); `fit::Placement { pub src: NormRect, pub dst: Rect }` (dst in target pixels, (0,0) = target top-left); `fit::place(src: Size, target: Size, mode: FitMode) -> Option<Placement>` (`None` if any dimension is 0). Callers compute one placement per monitor surface; the same mode gives different crops on the 16:10 panel and the 16:9 external (pinned by `one_video_fills_each_owner_monitor_its_own_way`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -638,6 +704,14 @@ fn center_handles_each_axis_separately() {
     assert_eq!(p.dst, Rect::new(0, 290, 1920, 790));
 }
 #[test]
+fn one_video_fills_each_owner_monitor_its_own_way() {
+    let ext = place(HD, HD, FitMode::Fill).unwrap();
+    let panel = place(HD, PANEL, FitMode::Fill).unwrap();
+    assert!(close(ext.src, FULL));
+    assert_eq!(ext.dst, Rect::new(0, 0, 1920, 1080));
+    assert!(close(panel.src, NormRect { left: 0.05, top: 0.0, right: 0.95, bottom: 1.0 }));
+}
+#[test]
 fn zero_sizes_give_no_placement() {
     assert!(place(Size { width: 0, height: 0 }, HD, FitMode::Fill).is_none());
     assert!(place(HD, Size { width: 1920, height: 0 }, FitMode::Fit).is_none());
@@ -656,7 +730,7 @@ Compute in `f64`. Fit: scale = min(tw/sw, th/sh); Fill: scale = max(...). Scaled
 - [ ] **Step 4: Run the tests to verify they pass**
 
 Run: `cargo test --lib -- fit::; cargo clippy --all-targets -- -D warnings`
-Expected: 8 tests pass; clippy clean.
+Expected: 9 tests pass; clippy clean.
 
 - [ ] **Step 5: Commit**
 
@@ -822,14 +896,14 @@ git commit -m "Add GIF player with disposal, transparency and bounded memory"
 git push
 ```
 
-### Task 9: Draw GIFs behind the icons
+### Task 9: Draw GIFs behind the icons on every monitor
 
 **Files:**
 - Create: `src/render/blit.hlsl`, `examples/gen_samples.rs`
 - Modify: `src/platform/d3d.rs` (`Blitter`), `src/pacing.rs` (`gif_wake_after`), `src/render/mod.rs`, `src/app.rs`
 
 **Interfaces:**
-- Consumes: `place`, `Placement`, `FitMode` (Task 7); `GifPlayer`, `media_kind`, `MediaError` (Task 8); `PlaybackClock`, `min_frame_gap` (Task 4); the surface kind chosen in Task 4.
+- Consumes: `place`, `Placement`, `FitMode` (Task 7); `GifPlayer`, `media_kind`, `MediaError` (Task 8); `PlaybackClock`, `min_frame_gap`, `SurfaceId`, the per-surface `drawing` flag (Task 4); the surface kind chosen in Task 4.
 - Produces:
   - `pacing::gif_wake_after(next_due: Duration, last_present: Duration, cap: FpsCap) -> Duration` = max(next_due, last_present + min_frame_gap(cap)).
   - `platform::d3d::Blitter`: `new(gpu: &Gpu) -> windows::core::Result<Blitter>`, `upload(&mut self, gpu: &Gpu, size: Size, rgba: &[u8]) -> windows::core::Result<()>`, `draw(&self, gpu: &Gpu, target: &BackBuffer, target_size: Size, placement: &Placement) -> windows::core::Result<()>`.
@@ -872,14 +946,14 @@ VsOut vs_main(uint id : SV_VertexID) {
 float4 ps_main(VsOut i) : SV_Target { return float4(tex.Sample(smp, i.uv).rgb, 1); }
 ```
 
-`Blitter` owns the shaders, a linear-clamp sampler, a 16-byte constant buffer, and an `R8G8B8A8_UNORM` `D3D11_USAGE_DEFAULT` texture that is recreated only when the size changes. `upload` = `UpdateSubresource` straight from the canvas (row pitch `width*4`, no extra copy). `draw` = clear the RTV to black, viewport = `placement.dst`, constant buffer = `placement.src` as (left, top, right−left, bottom−top), `Draw(3, 0)`. Transparent GIF pixels come out black.
+`Blitter` owns the shaders, a linear-clamp sampler, a 16-byte constant buffer, and an `R8G8B8A8_UNORM` `D3D11_USAGE_DEFAULT` texture that is recreated only when the size changes. There is one `Blitter` (one texture) for all monitors. `upload` = `UpdateSubresource` straight from the canvas (row pitch `width*4`, no extra copy). `draw` = clear the RTV to black, viewport = `placement.dst`, constant buffer = `placement.src` as (left, top, right−left, bottom−top), `Draw(3, 0)`; it may be called several times per upload with different targets. Transparent GIF pixels come out black.
 
 - [ ] **Step 4: Add the GIF source to the render thread**
 
-- `Load(path)`: `media_kind(&path)`; for `Gif`, `GifPlayer::open`. On error push `LoadFailed(path, e)` and keep the current source playing. On success replace the source, `clock.reset(now, playing)`, upload and draw the first frame if a surface exists, push `Loaded(path)` (and `FramePresented` after the first present). `Mp4` → `LoadFailed(path, MediaError::UnsupportedCodec { .. })` until Task 11.
-- GIF tick: `adv = player.advance(clock.elapsed(now))`; if `changed`, upload + draw + present and remember `last_present`. Next wake = `gif_wake_after(next_due, last_present, cap)` measured on the playback clock; `next_due == None` → cancel the timer (a static GIF costs nothing after its first frame).
-- `SetFit(mode)` stores the mode and redraws once. `Resize` redraws once. Both work while paused.
-- Device loss with a GIF source: recreate `Gpu`, `Surface`, `Blitter`, re-upload the current canvas, redraw.
+- `Load(path)`: `media_kind(&path)`; for `Gif`, `GifPlayer::open` once (never one player per monitor). On error push `LoadFailed(path, e)` and keep the current source playing. On success replace the source, `clock.reset(now, playing)`, upload the first frame once and draw it on every drawing surface, push `Loaded(path)` (and `FramePresented(id)` after each surface's first present). `Mp4` → `LoadFailed(path, MediaError::UnsupportedCodec { .. })` until Task 11.
+- GIF tick: `adv = player.advance(clock.elapsed(now))`; if `changed`, upload once, then for each drawing surface draw with `place(player.size(), surface.size(), fit)` and present; remember `last_present`. Next wake = `gif_wake_after(next_due, last_present, cap)` measured on the playback clock; `next_due == None` → cancel the timer (a static GIF costs nothing after its first frame).
+- `SetFit(mode)` stores the mode and redraws every surface once from the uploaded texture. `Resize { id, .. }` and a new `AttachSurface` redraw only that surface. All of these work while paused and do not advance the player.
+- Device loss with a GIF source: recreate `Gpu`, every `Surface`, the `Blitter`, re-upload the current canvas, redraw every surface.
 
 - [ ] **Step 5: Generate the sample GIF and play it from the command line**
 
@@ -890,13 +964,13 @@ float4 ps_main(VsOut i) : SV_Target { return float4(tex.Sample(smp, i.uv).rgb, 1
 
 Run: `cargo test --lib; cargo clippy --all-targets -- -D warnings; cargo run --example gen_samples`
 Then run the Task 3 Step 8 sequence with `cargo run -- target\samples\sample.gif` and labels `t9-running`/`t9-exited`.
-Expected: all tests pass; probes exit 0/0 (the sample uses the pattern colors); the PNG shows the square stretched to fill the primary monitor behind the icons.
+Expected: all tests pass; probes exit 0/0 (the sample uses the pattern colors); the PNG shows the GIF filling both monitors behind the icons, edge to edge on the 16:9 external and with about 5% cropped from each side on the 16:10 panel (Fill applied per monitor), and the square is at the same point of its path on both.
 
 - [ ] **Step 7: Commit**
 
 ```powershell
 git add src examples
-git commit -m "Play GIF wallpapers behind the desktop icons"
+git commit -m "Play GIF wallpapers behind the desktop icons on every monitor"
 git push
 ```
 
@@ -1002,6 +1076,15 @@ fn sample_with_space_in_path_produces_a_frame() {
     // with place(native, 320x180, Fill); read_back; assert some pixel is within ±24 of #2040A0 (BGRA order).
 }
 #[test]
+#[ignore = "needs a GPU and Media Foundation; run `cargo run --example gen_samples` first"]
+fn one_frame_transfers_to_two_differently_shaped_targets() {
+    // One VideoPlayer on target/samples/sample-1080p.mp4; wait for Ready; play(); wait for on_video_stream_tick().
+    // Without another tick, transfer_frame into create_offscreen(320x180) with place(native, 320x180, Fill)
+    // and into create_offscreen(288x180) with place(native, 288x180, Fill) (the owner's 16:9 and 16:10 shapes).
+    // read_back both: each has a pixel within ±24 of #2040A0, and the 288x180 one has no black column at x=0
+    // (Fill crops, it does not letterbox). Proves one decode feeds every monitor.
+}
+#[test]
 #[ignore = "needs Media Foundation"]
 fn garbage_mp4_reports_an_error() {
     // Write 4096 bytes of 0xAB to temp_dir()/napwall-bad-<pid>.mp4; open; within 5 s expect
@@ -1031,25 +1114,25 @@ Expected: compile errors for the missing items.
 
 - `Load(path)` with `Mp4`: increment `load_id`, `VideoPlayer::open` with a callback that sends `RenderCmd::Video { load_id, event }` and sets the command event. Keep it as `pending`; the old source keeps playing.
 - `Video { Ready }` for the pending id: `native_size()` `None` → `LoadFailed(Corrupt)`; otherwise swap pending → current (dropping the old one), `play()` or `pause()` to match state, push `Loaded(path)`, draw once. `Video { Error }` for the pending id → `LoadFailed`, drop pending. For the current id → `PlaybackFailed`, keep the last frame, cancel the timer. Stale ids are ignored.
-- Tick at `video_tick_interval(cap, refresh_hz)`; when `on_video_stream_tick()` is true, `transfer_frame` into the back buffer with `place(native, surface size, fit)` and present. Presents therefore follow the source rate, or the cap if it is lower.
-- `Pause` → `player.pause()` and cancel the timer. `SetFit`/`Resize` while paused → `transfer_frame` + present once (the engine still holds the current frame).
-- Device loss with a video source: recreate `Gpu`/`Surface`, re-open the player on the same path (playback restarts from the beginning; note it in the README limitations).
+- One `VideoPlayer` for all monitors, never one per monitor. Tick at `video_tick_interval(cap, max refresh_hz over drawing surfaces)`; call `on_video_stream_tick()` once per tick, and when it is true, `transfer_frame` into each drawing surface's back buffer with `place(native, surface.size(), fit)` and present each. Presents therefore follow the source rate, or the cap if it is lower, on every monitor.
+- `Pause` → `player.pause()` and cancel the timer. `SetFit` while paused → `transfer_frame` + present once on every surface; `Resize { id, .. }` or a new `AttachSurface` while paused → the same on that surface only (the engine still holds the current frame).
+- Device loss with a video source: recreate `Gpu` and every `Surface`, re-open the player on the same path (playback restarts from the beginning; note it in the README limitations).
 
 - [ ] **Step 6: Run the tests**
 
 Run: `cargo test --lib; cargo test --lib -- mf:: --ignored; cargo clippy --all-targets -- -D warnings`
-Expected: all non-ignored tests pass; the 2 ignored MF tests pass locally; clippy clean.
+Expected: all non-ignored tests pass; the 3 ignored MF tests pass locally; clippy clean.
 
 - [ ] **Step 7: Check it on the real desktop**
 
 Run the Task 3 Step 8 sequence with `cargo run -- "target\samples\with space\sample 1080p.mp4"` (labels `t11-running`/`t11-exited`). Then run `cargo run -- target\samples\garbage.mp4` after writing 4096 bytes of `0xAB` to that path, and probe with `-Expect normal` (label `t11-garbage`).
-Expected: probes exit 0/0/0. With the sample, the PNG shows the moving bar, and the probe still exits 0 when re-run after 12 s (past the 10 s loop point). The garbage file prints a `diag!` error and leaves the normal desktop. Whether the loop has a visible black flash is checked by the owner in Task 19.
+Expected: probes exit 0/0/0. With the sample, the PNG shows the moving bar on both monitors at the same point of its sweep, and the probe still exits 0 when re-run after 12 s (past the 10 s loop point). The garbage file prints a `diag!` error and leaves the normal desktop. Whether the loop has a visible black flash is checked by the owner in Task 19.
 
 - [ ] **Step 8: Commit**
 
 ```powershell
 git add src
-git commit -m "Play MP4 wallpapers with the Media Foundation Media Engine"
+git commit -m "Play MP4 wallpapers on every monitor from one Media Engine"
 git push
 ```
 
@@ -1072,11 +1155,12 @@ Locale-independent (perf-counter paths are translated on non-English Windows; WM
 - [ ] **Step 2: Measure the release build while playing**
 
 Run: `cargo build --release`. Start `target\release\napwall.exe target\samples\sample-1080p.mp4` in the background, wait 10 s, run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\measure.ps1 -Seconds 60 -Label mp4-playing`, then `taskkill /im napwall.exe`. Repeat with `target\samples\sample.gif` and label `gif-playing`.
+Measure docked, with both monitors attached and the wallpaper drawing on both (the owner's normal setup); the targets apply to this case.
 Expected: both JSON files exist. Targets: `cpu_pct_total` < 3, `private_ws_mb_max` < 80, and for MP4 `video_decode_pct_avg` > 0.
 
 - [ ] **Step 3: Record the numbers**
 
-`docs/measurements.md`: machine (CPU model from `Get-CimInstance Win32_Processor`, GPU, Windows build, primary monitor resolution and refresh), then a table with scenario, CPU %, RAM avg/max, Video Decode avg. For any missed target, write the measured number and the cause found (for example ticking at a 120 Hz refresh, or MF threads). Do not change the targets. If the MP4 CPU target is missed because of tick rate, the first lever to try is reading the source frame rate and ticking at min(source, refresh, cap); report before and after.
+`docs/measurements.md`: machine (CPU model from `Get-CimInstance Win32_Processor`, GPU, Windows build, every monitor's resolution, scaling and refresh), then a table with scenario, monitors drawing, CPU %, RAM avg/max, Video Decode avg. For any missed target, write the measured number and the cause found (for example ticking at the panel's 120 Hz refresh, MF threads, or the 2880×1800 panel's two swap-chain buffers, about 41 MB, if GPU allocations count toward private working set on this integrated GPU). Do not change the targets. If the MP4 CPU target is missed because of tick rate, the first lever to try is reading the source frame rate and ticking at min(source, fastest drawing refresh, cap); report before and after.
 
 - [ ] **Step 4: Commit**
 
@@ -1373,20 +1457,20 @@ Ids as listed under Interfaces. `resolve_startup_file`: the CLI path if given, e
 
 - [ ] **Step 5: Wire the controller in `app.rs`**
 
-Startup order: `single_instance` → `set_dpi_awareness` → `install_crash_handlers` → `ComGuard::init_sta` → `parse_args` → `Ui::create` → `install_console_handler` → `repaint_desktop` → `load_from(config_path)` → `RenderHandle::spawn` → `Tray::add(ui.handle(), status_text(..))` → attach (`find_host` error → `show_error(AttachError text)`, wait for `TaskbarCreated`) → send `SetFit`, `SetFpsCap` from config → `resolve_startup_file(args.file, &config, Path::exists)`: `Play` → `Load`; `Missing(p)` → `show_error(MediaError::NotFound { path: p })` and keep `last_file` in the config (the drive may come back); `Idle` → nothing (window stays hidden, normal desktop). `--test-pattern` still overrides everything.
+Startup order: `single_instance` → `set_dpi_awareness` → `install_crash_handlers` → `ComGuard::init_sta` → `parse_args` → `Ui::create` → `install_console_handler` → `repaint_desktop` → `load_from(config_path)` → `RenderHandle::spawn` → `Tray::add(ui.handle(), status_text(..))` → attach one wall per monitor (Task 5's `reattach`; `find_host` error → `show_error(AttachError text)`, wait for `TaskbarCreated`) → send `SetFit`, `SetFpsCap` from config → `resolve_startup_file(args.file, &config, Path::exists)`: `Play` → `Load`; `Missing(p)` → `show_error(MediaError::NotFound { path: p })` and keep `last_file` in the config (the drive may come back); `Idle` → nothing (window stays hidden, normal desktop). `--test-pattern` still overrides everything.
 Events:
 - `TrayMenuRequested` → `show_menu`, then: `ChooseFile` → `pick_media_file`; `media_kind` error → `show_error`; else `Load(path)`. `TogglePause` → `set_manual(!is_manual())`, then `apply_pause()`. `Fit`/`Fps` → update the config, send `SetFit`/`SetFpsCap`, save. Toggles → flip the config field, `set_toggles`, `apply_pause()`, save. `Exit` → exit sequence.
 - `apply_pause()`: send `Play` or `Pause` only when `should_play()` changed; update the tooltip.
-- Render events: `Loaded(p)` → current file = `p`, `config.last_file = Some(p)`, save, tooltip. `LoadFailed(_, e)` / `PlaybackFailed(_, e)` → `show_error(&e.to_string())`. `FramePresented` → `window.show()`.
+- Render events: `Loaded(p)` → current file = `p`, `config.last_file = Some(p)`, save, tooltip. `LoadFailed(_, e)` / `PlaybackFailed(_, e)` → `show_error(&e.to_string())` once per failure, not once per monitor. `FramePresented(id)` → show that wall's window.
 - `TaskbarCreated` → `tray.readd()` as well as `reattach()`.
 - Save errors only `diag!` (no dialog spam).
-- Exit sequence (Close, Exit, EndSession): `render.shutdown()` → destroy the window → `repaint_desktop()` → drop the tray → `Ui::quit()` → `signal_cleanup_done()`.
+- Exit sequence (Close, Exit, EndSession): `render.shutdown()` → destroy every wall's window → `repaint_desktop()` → drop the tray → `Ui::quit()` → `signal_cleanup_done()`.
 
 - [ ] **Step 6: Run the tests and the persistence check**
 
 Run: `cargo test --lib; cargo clippy --all-targets -- -D warnings; cargo build --release`
 Then start `target\release\napwall.exe target\samples\sample.gif`, wait 3 s, run `Get-Content "$env:APPDATA\Napwall\config.toml"`, `taskkill /im napwall.exe`, start `target\release\napwall.exe` with no argument, wait 3 s, probe `-Expect pattern` (label `t15-restored`), `taskkill /im napwall.exe`.
-Expected: all tests pass; the config holds `last_file` with the full sample path; the restart with no argument shows the GIF again (probe exit 0).
+Expected: all tests pass; the config holds `last_file` with the full sample path; the restart with no argument shows the GIF again on every monitor (probe exit 0).
 
 - [ ] **Step 7: Commit**
 
@@ -1408,7 +1492,7 @@ git push
 
 **Interfaces:**
 - Consumes: `geom::Rect`.
-- Produces: `occlusion::WindowInfo { pub rect: Rect, pub visible: bool, pub iconic: bool, pub cloaked: bool, pub tool_window: bool, pub no_activate: bool, pub app_window: bool, pub has_owner: bool, pub shell: bool }` (`Clone, Copy, Debug, Default`); `is_ordinary(w: &WindowInfo) -> bool`; `is_covered(target: Rect, windows: &[WindowInfo]) -> bool`; `is_fullscreen(fg: &WindowInfo, monitor: Rect) -> bool`; `notification_state_is_fullscreen(state: i32) -> bool`.
+- Produces: `occlusion::WindowInfo { pub rect: Rect, pub visible: bool, pub iconic: bool, pub cloaked: bool, pub tool_window: bool, pub no_activate: bool, pub app_window: bool, pub has_owner: bool, pub shell: bool }` (`Clone, Copy, Debug, Default`); `is_ordinary(w: &WindowInfo) -> bool`; `is_covered(target: Rect, windows: &[WindowInfo]) -> bool`; `occlusion::Coverage { pub per_monitor: Vec<bool>, pub all: bool }` (`Debug, PartialEq`); `coverage(work_areas: &[Rect], windows: &[WindowInfo]) -> Coverage` (`per_monitor[i] = is_covered(work_areas[i], windows)`, `all` = at least one monitor and every entry true); `is_fullscreen(fg: &WindowInfo, monitor: Rect) -> bool`; `notification_state_is_fullscreen(state: i32) -> bool`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1446,6 +1530,26 @@ fn window_spanning_both_monitors_covers_primary() {
 }
 #[test]
 fn no_windows_means_not_covered() { assert!(!is_covered(WORK, &[])); }
+const PANEL_WORK: Rect = Rect::new(-2880, 0, 0, 1752);
+#[test]
+fn covering_one_monitor_leaves_the_other_playing() {
+    let c = coverage(&[PANEL_WORK, WORK], &[win(WORK)]);
+    assert_eq!(c, Coverage { per_monitor: vec![false, true], all: false });
+}
+#[test]
+fn covering_every_monitor_is_all_covered() {
+    let c = coverage(&[PANEL_WORK, WORK], &[win(WORK), win(PANEL_WORK)]);
+    assert_eq!(c, Coverage { per_monitor: vec![true, true], all: true });
+}
+#[test]
+fn one_window_spanning_both_monitors_covers_both() {
+    let c = coverage(&[PANEL_WORK, WORK], &[win(Rect::new(-2880, 0, 1920, 1800))]);
+    assert!(c.all);
+}
+#[test]
+fn no_monitors_is_never_all_covered() {
+    assert_eq!(coverage(&[], &[win(WORK)]), Coverage { per_monitor: vec![], all: false });
+}
 #[test]
 fn borderless_fullscreen_is_fullscreen() { assert!(is_fullscreen(&win(MON), MON)); }
 #[test]
@@ -1474,18 +1578,18 @@ Expected: compile errors for the missing items.
 
 - [ ] **Step 3: Implement**
 
-`is_ordinary` (the Alt-Tab rule): visible, not iconic, not cloaked, not shell, not a tool window, not (no-activate without app-window), not (owned without app-window), non-empty rect. `is_covered`: start from `[target]`; for each ordinary window, subtract its rect from every remaining rect (a subtraction splits one rect into at most 4); covered when nothing remains; `false` for an empty list. `is_fullscreen`: visible, not iconic, not cloaked, not shell, and `fg.rect` contains `monitor` (tool windows count, because some games use them).
+`is_ordinary` (the Alt-Tab rule): visible, not iconic, not cloaked, not shell, not a tool window, not (no-activate without app-window), not (owned without app-window), non-empty rect. `is_covered`: start from `[target]`; for each ordinary window, subtract its rect from every remaining rect (a subtraction splits one rect into at most 4); covered when nothing remains; `false` for an empty list. `coverage` maps `is_covered` over the work areas. `is_fullscreen`: visible, not iconic, not cloaked, not shell, and `fg.rect` contains `monitor` (tool windows count, because some games use them).
 
 - [ ] **Step 4: Run them to verify they pass**
 
 Run: `cargo test --lib -- occlusion::; cargo clippy --all-targets -- -D warnings`
-Expected: 14 tests pass; clippy clean.
+Expected: 18 tests pass; clippy clean.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
 git add src/occlusion.rs src/lib.rs
-git commit -m "Add occlusion and fullscreen detection math"
+git commit -m "Add per-monitor occlusion and fullscreen detection math"
 git push
 ```
 
@@ -1493,11 +1597,12 @@ git push
 
 **Files:**
 - Create: `src/platform/watch.rs`
-- Modify: `src/platform/window.rs`, `src/platform/monitor.rs` (`monitor_for_window`), `src/app.rs`
+- Modify: `src/platform/window.rs`, `src/platform/monitor.rs` (`monitor_for_window`), `src/render/mod.rs` (`SetDrawing`), `src/app.rs`
 
 **Interfaces:**
-- Consumes: `WindowInfo`, `is_covered`, `is_fullscreen`, `notification_state_is_fullscreen` (Task 16); `PauseState`, `AutoReason` (Task 14); `primary_monitor` (Task 3).
+- Consumes: `WindowInfo`, `coverage`, `Coverage`, `is_fullscreen`, `notification_state_is_fullscreen` (Task 16); `PauseState`, `AutoReason` (Task 14); `Wall`, `MonitorInfo` (Tasks 3, 5); `SurfaceId`, the per-surface `drawing` flag and re-arm rule (Task 4).
 - Produces:
+  - New `RenderCmd::SetDrawing { id: SurfaceId, drawing: bool }`. `false` → that surface is skipped on every tick and the timer re-arms by Task 4's rule 4 (no drawing surface → cancelled). `true` → draw the current frame on that surface once right away (pattern, uploaded GIF texture, or `transfer_frame`; also while paused, so an uncovered monitor never shows a stale frame), then re-arm.
   - `platform::watch::Watchers`: `install(controller: WindowHandle) -> windows::core::Result<Watchers>`, `track_foreground(&mut self)`; `Drop` unhooks and unregisters.
   - `platform::watch::{snapshot_windows() -> Vec<WindowInfo>, foreground() -> Option<(WindowInfo, Rect)>, notification_state() -> i32, on_battery() -> bool, clear_pending()}`.
   - `platform::monitor::monitor_for_window(hwnd: isize) -> Option<MonitorInfo>`.
@@ -1514,18 +1619,18 @@ git push
 
 - [ ] **Step 2: Wire it into `app.rs`**
 
-`Watchers::install` after the tray. `fn reevaluate()`: `clear_pending()`; fullscreen = `config.pause_on_fullscreen && (notification_state_is_fullscreen(notification_state()) || foreground().is_some_and(|(w, m)| is_fullscreen(&w, m)))`; covered = `config.pause_when_covered && is_covered(primary_monitor().work, &snapshot_windows())` (skip the snapshot when the toggle is off); `set_condition` for both; `apply_pause()`. Fullscreen on any monitor pauses (the spec says "fullscreen foreground app" without naming a monitor). `ForegroundChanged` → `track_foreground()` then `reevaluate()`. `Reevaluate` → `reevaluate()`. `SessionLock(b)` → `set_condition(Locked, b)`, `apply_pause()`, and `reevaluate()` on unlock. `PowerSource` → `set_condition(OnBattery, on_battery)`, `apply_pause()`. `Resumed` → treat as `LayoutChanged` (re-validate the host; a lost device is caught at the next present). Toggling a pause option in the tray also calls `reevaluate()`. Call `reevaluate()` once at startup. `diag!` every evaluation as `reevaluate: fullscreen=.. covered=.. locked=.. battery=.. play=..`.
+`Watchers::install` after the tray. Each `Wall` gains `drawing: bool` (starts `true`). `fn reevaluate()`: `clear_pending()`; fullscreen = `config.pause_on_fullscreen && (notification_state_is_fullscreen(notification_state()) || foreground().is_some_and(|(w, m)| is_fullscreen(&w, m)))`; coverage = if `config.pause_when_covered`, `coverage(&walls' monitor.work in walls order, &snapshot_windows())`, else every entry `false` and `all = false` (skip the snapshot). For each wall whose `!coverage.per_monitor[i]` differs from `drawing`, update it and send `SetDrawing { id, drawing }`. Then `set_condition(Fullscreen, fullscreen)`, `set_condition(Covered, coverage.all)`, `apply_pause()`. So a maximized window on one monitor stops drawing there and the other monitor keeps playing; only when every monitor is covered (or another condition holds) does playback pause, and the tooltip shows the pause reason. Fullscreen on any monitor pauses all monitors (the spec pauses playback entirely when "another pause condition holds"). Walls added by Task 5's `add_wall` start drawing, and `LayoutChanged` handling ends with `reevaluate()` so a new monitor's coverage is known at once. `ForegroundChanged` → `track_foreground()` then `reevaluate()`. `Reevaluate` → `reevaluate()`. `SessionLock(b)` → `set_condition(Locked, b)`, `apply_pause()`, and `reevaluate()` on unlock. `PowerSource` → `set_condition(OnBattery, on_battery)`, `apply_pause()`. `Resumed` → treat as `LayoutChanged` (re-validate the host; a lost device is caught at the next present). Toggling a pause option in the tray also calls `reevaluate()`. Call `reevaluate()` once at startup. `diag!` every evaluation as `reevaluate: fullscreen=.. covered=[..] all_covered=.. locked=.. battery=.. play=..` (`covered` lists each wall's device and bool).
 
 - [ ] **Step 3: Build, lint, test, and check the log**
 
 Run: `cargo test --lib; cargo clippy --all-targets -- -D warnings`. Start `cargo run -- target\samples\sample.gif` in the background and read its stderr for 5 s, then `taskkill /im napwall.exe`.
-Expected: all tests pass; clippy clean; the log shows one `reevaluate:` line at startup with `locked=false` and `battery=` matching `(Get-CimInstance Win32_Battery).BatteryStatus` (2 = on AC → `false`). Behavior under maximize/fullscreen/lock is checked by the owner in Task 19.
+Expected: all tests pass; clippy clean; the log shows one `reevaluate:` line at startup with one `covered` entry per monitor, `locked=false` and `battery=` matching `(Get-CimInstance Win32_Battery).BatteryStatus` (2 = on AC → `false`). Behavior under maximize/fullscreen/lock is checked by the owner in Task 19.
 
 - [ ] **Step 4: Commit**
 
 ```powershell
 git add src
-git commit -m "Pause automatically on fullscreen, covered desktop, lock and battery"
+git commit -m "Pause automatically on fullscreen, covered monitors, lock and battery"
 git push
 ```
 
@@ -1545,7 +1650,7 @@ Expected: numbers recorded; any missed target is listed with its measured value 
 
 - [ ] **Step 2: Write the README**
 
-Sections in order: **What it is** (one paragraph: plays a local MP4 or GIF behind the desktop icons, tray only, pauses when hidden). **Features** (the tray menu items with their exact labels, auto-pause conditions, settings file `%APPDATA%\Napwall\config.toml`). **Build** (install rustup `stable-x86_64-pc-windows-msvc` and Visual Studio 2022 Build Tools with the C++ workload and a Windows SDK; `cargo build --release`; binary at `target\release\napwall.exe`; `cargo run --example gen_samples` for test media; `cargo test`, and `cargo test -- --ignored` for GPU/Media Foundation tests). **Usage** (start it, use the tray icon; `napwall.exe <file>` also works). **How it works** (the two threads; desktop attach summary linking `docs/desktop-integration.md`; MP4 via `IMFMediaEngine` + `TransferVideoFrame` into a D3D11 flip-model swap chain sharing the device through `IMFDXGIDeviceManager`; GIF decoded and composed in Rust, uploaded to one texture; event-driven pausing; where `unsafe` lives). **Resource usage** (the table from `docs/measurements.md`, with the machine). **Limitations** (Windows 10 untested; video on the primary monitor only; no audio; codecs are whatever Windows provides: H.264 built in, HEVC/AV1 need Store extensions; GIFs up to 2560×1440; after a GPU reset an MP4 restarts from the beginning; a hard kill can leave a stale frame until the next launch; relies on undocumented Explorer window layout). **License** (MIT OR Apache-2.0).
+Sections in order: **What it is** (one paragraph: plays a local MP4 or GIF behind the desktop icons on every monitor, tray only, pauses when hidden). **Features** (the tray menu items with their exact labels; the same file on every monitor with the fit mode applied to each monitor's shape; auto-pause conditions, including that a fully covered monitor stops drawing and playback pauses when every monitor is covered; settings file `%APPDATA%\Napwall\config.toml`). **Build** (install rustup `stable-x86_64-pc-windows-msvc` and Visual Studio 2022 Build Tools with the C++ workload and a Windows SDK; `cargo build --release`; binary at `target\release\napwall.exe`; `cargo run --example gen_samples` for test media; `cargo test`, and `cargo test -- --ignored` for GPU/Media Foundation tests). **Usage** (start it, use the tray icon; `napwall.exe <file>` also works). **How it works** (the two threads; desktop attach summary linking `docs/desktop-integration.md`; one child window and flip-model swap chain per monitor on one D3D11 device; the file decoded once and drawn to every monitor; MP4 via `IMFMediaEngine` + one `TransferVideoFrame` per monitor, sharing the device through `IMFDXGIDeviceManager`; GIF decoded and composed in Rust, uploaded once to one texture and drawn per monitor; event-driven pausing; where `unsafe` lives). **Resource usage** (the table from `docs/measurements.md`, with the machine). **Limitations** (Windows 10 untested; the same file on every monitor, no different file per monitor and no spanning one video across monitors; no audio; codecs are whatever Windows provides: H.264 built in, HEVC/AV1 need Store extensions; GIFs up to 2560×1440; after a GPU reset an MP4 restarts from the beginning; a hard kill can leave a stale frame until the next launch; relies on undocumented Explorer window layout). **License** (MIT OR Apache-2.0).
 
 - [ ] **Step 3: Commit**
 
@@ -1568,24 +1673,24 @@ Expected: all pass.
 - [ ] **Step 2: STOP — hand the checklist to the owner and wait**
 
 Ask the owner to run `target\release\napwall.exe` (no terminal needed) and report pass/fail per item:
-1. Tray → Choose wallpaper… → an MP4 of their own: it plays behind the icons on the primary monitor, loops without a long black flash, and makes no sound.
-2. Same with a GIF of their own: plays at normal speed and loops.
-3. Each Fit mode changes the picture as named; each FPS cap visibly changes smoothness (Source rate vs 15 FPS).
-4. Pause stops the motion; Resume continues. The tooltip says what state it's in.
-5. Maximize a browser on the primary monitor: tooltip shows "paused (desktop covered)"; restore it: playback resumes. Turn the toggle off: maximizing no longer pauses.
-6. Fullscreen a video (F11 in a browser) or start a game: paused; leave fullscreen: resumes.
+1. Tray → Choose wallpaper… → an MP4 of their own: it plays behind the icons on both monitors, in step with each other, loops without a long black flash, and makes no sound.
+2. Same with a GIF of their own: plays at normal speed on both monitors and loops.
+3. Each Fit mode changes the picture as named on both monitors (Fill and Fit look different on the 16:10 panel and the 16:9 external, because each monitor gets its own fit); each FPS cap visibly changes smoothness (Source rate vs 15 FPS).
+4. Pause stops the motion on both monitors; Resume continues. The tooltip says what state it's in.
+5. Maximize a browser on the external monitor only: the laptop panel keeps playing and the tooltip still says "playing". Maximize a second window on the laptop panel too: tooltip shows "paused (desktop covered)". Restore either window: playback resumes, and the uncovered monitor shows the moving wallpaper, not an old frame. Turn the toggle off: maximizing no longer pauses.
+6. Fullscreen a video (F11 in a browser) or start a game on either monitor: playback pauses on both monitors; leave fullscreen: resumes.
 7. Win+L, then log back in: it is playing again.
 8. Unplug the charger with "Pause on battery" on: paused; plug in: resumes.
 9. Exit from the tray, start it again: the last wallpaper and settings come back.
 10. Choose a `.txt` renamed to `.mp4` and a real `.txt`: readable messages, the previous wallpaper keeps playing.
-11. Icons, desktop right-click, Alt-Tab, Explorer restart, monitor unplug/replug and scaling changes behave as in the Milestone 0 gate.
+11. Icons, desktop right-click, Alt-Tab, Explorer restart, monitor unplug/replug and scaling changes behave as in the Milestone 0 gate, now with the chosen wallpaper: after replugging, the external monitor plays it again.
 12. Close the laptop lid (sleep), wake it: the wallpaper plays again, no black or frozen screen.
 13. Tray → Exit: normal wallpaper on both monitors, no frozen frame.
 
 - [ ] **Step 3: Measure the paused state with the owner**
 
-While the owner keeps an MP4 playing, ask them to choose Pause from the tray, then run `scripts\measure.ps1 -Seconds 60 -Label paused-manual`. Then ask them to maximize a window over the primary monitor, and run it again with `-Label paused-covered`.
-Expected: `cpu_pct_total` ≈ 0 (report the value), `private_ws_mb_max` no higher than the playing run. If MF threads keep the CPU above ~0 while paused, report the number and the cause; do not relax the target.
+While the owner keeps an MP4 playing, ask them to choose Pause from the tray, then run `scripts\measure.ps1 -Seconds 60 -Label paused-manual`. Then ask them to choose Resume and maximize a window on every monitor, and run it again with `-Label paused-covered`. Finally ask them to restore the window on the laptop panel only (external still covered) and run it with `-Label one-covered`; record it as a playing row (one monitor drawing).
+Expected: for `paused-manual` and `paused-covered`, `cpu_pct_total` ≈ 0 (report the value) and `private_ws_mb_max` no higher than the playing run; `one-covered` meets the playing targets and its CPU is no higher than `mp4-playing-final`. If MF threads keep the CPU above ~0 while paused, report the number and the cause; do not relax the target.
 
 - [ ] **Step 4: Record and commit**
 
@@ -1620,21 +1725,21 @@ Greenfield: every file is new. "Covers" names the tests (or check) that pin each
 |---|---|---|
 | `Cargo.toml`, `src/lib.rs`, `src/main.rs`, CI, licenses | 1 | build + clippy + `cargo test`, CI run in Task 2 |
 | `src/geom.rs`, `src/args.rs`, `src/platform/desktop.rs` | 3, 5 | `geom::tests::*` (4), `args::tests::*` (3), `desktop::tests::*` (4); probe `t3-*` |
-| `src/platform/{com,process,window,monitor}.rs`, `scripts/probe-desktop.ps1` | 3, 5 | `process::tests::panic_hook_runs_restore_first`; probes; Task 6 checklist |
-| `src/pacing.rs`, `src/render/pattern.rs`, `src/platform/{d3d,wait}.rs`, `src/render/mod.rs` | 4, 9, 11 | `pacing::tests::*` (7), `pattern::tests::*` (2), `d3d::tests::*` (3); probes `t4-*` |
-| `src/layout.rs` | 5 | `layout::tests::*` (2) |
+| `src/platform/{com,process,window,monitor}.rs`, `scripts/probe-desktop.ps1` | 3, 5, 17 | `process::tests::panic_hook_runs_restore_first`; probes (pattern required on every screen); Task 6 checklist |
+| `src/pacing.rs`, `src/render/pattern.rs`, `src/platform/{d3d,wait}.rs`, `src/render/mod.rs` | 4, 9, 11, 17 | `pacing::tests::*` (7), `pattern::tests::*` (2), `d3d::tests::*` (3); probes `t4-*` |
+| `src/layout.rs` | 5 | `layout::tests::*` (9: `layout_action` 2, `monitor_changes` 7) |
 | `docs/desktop-integration.md` | 6, 19 | owner gates |
-| `src/fit.rs` | 7, 13 | `fit::tests::*` (8) |
+| `src/fit.rs` | 7, 13 | `fit::tests::*` (9) |
 | `src/media/{mod,gif}.rs` | 8 | `media::tests::*` (14) |
 | `src/render/blit.hlsl`, `examples/gen_samples.rs` | 9, 10 | probe `t9-*` |
-| `src/platform/mf_encode.rs`, `src/platform/mf.rs` | 10, 11 | `mf_encode::tests::writes_an_mp4_container` (ignored), `mf::tests::*` (3 + 2 ignored); probes `t11-*` |
+| `src/platform/mf_encode.rs`, `src/platform/mf.rs` | 10, 11 | `mf_encode::tests::writes_an_mp4_container` (ignored), `mf::tests::*` (3 + 3 ignored, incl. `one_frame_transfers_to_two_differently_shaped_targets`); probes `t11-*` |
 | `scripts/measure.ps1`, `docs/measurements.md` | 12, 18, 19 | JSON output per scenario |
 | `src/config.rs` | 13 | `config::tests::*` (9) |
 | `src/pause.rs` | 14 | `pause::tests::*` (9) |
 | `src/menu.rs`, `src/startup.rs`, `src/platform/{tray,dialog}.rs`, `src/app.rs` | 15 | `menu::tests::*` (1), `startup::tests::*` (5); persistence check |
-| `src/occlusion.rs` | 16 | `occlusion::tests::*` (14) |
-| `src/platform/watch.rs` | 17 | startup `reevaluate:` log; Task 19 items 5–8 |
+| `src/occlusion.rs` | 16 | `occlusion::tests::*` (18, incl. 4 `coverage` tests) |
+| `src/platform/watch.rs` | 17 | startup `reevaluate:` log with one `covered` entry per monitor; Task 19 items 5–8 |
 | `README.md` | 1, 18, 19 | owner review |
 
-Verified while planning: repo is on `master` at `9a7fe6c` with only `IDEA-BRIEF.md` and `docs/`; `.agents/` is excluded through `.git/info/exclude`; crate versions and every `windows` feature named in Task 1 exist on crates.io (0.101.0); the machine's Windows build, GPU, battery and monitor layout as listed under "Facts found while planning". Not verified: nothing was compiled or run, because Rust is still being installed, so no test passes today.
+Verified while planning: repo is on `master` at `9a7fe6c` with only `IDEA-BRIEF.md` and `docs/`; `.agents/` is excluded through `.git/info/exclude`; crate versions and every `windows` feature named in Task 1 exist on crates.io (0.101.0); the machine's Windows build, GPU, battery and monitor layout as listed under "Facts found while planning". Toolchain checked for the multi-monitor revision (`a4c29a1`): rustc/cargo 1.100.1, `stable-x86_64-pc-windows-msvc`, clippy 0.1.100, gh 2.106.1 (not logged in). Not verified: no crate exists yet, so nothing was compiled or run and no test passes today.
 

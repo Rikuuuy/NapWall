@@ -1,0 +1,77 @@
+# Desktop integration: spike findings
+
+Napwall draws its wallpaper in its own windows, placed inside Explorer's desktop window tree so that the desktop icons stay on top and keep working. Milestone 0 was a spike to find out how that works on a current Windows 11 build before any video code was written. This file records what the spike showed on real hardware.
+
+The spike app is `napwall --test-pattern`: a blue (`#2040A0`) background with a moving magenta (`#FF00FF`) bar, drawn with Direct3D 11 on every monitor. `scripts/probe-desktop.ps1` takes a screenshot of the whole virtual screen and samples points on each monitor to check whether the pattern (or the normal wallpaper) is showing there.
+
+## Tested on
+
+- Windows 11, DisplayVersion 26H2, build 26300.10248 (`CurrentBuild`/`UBR` from `HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion`; the registry `ProductName` still says "Windows 10 Home Single Language", which Windows 11 does on every build).
+- Intel Arc Graphics, driver 31.0.101.5328.
+- A laptop docked to one external monitor (layout under "Monitors").
+
+## Desktop layout seen
+
+**Raised.** `SHELLDLL_DefView` (the icon view) is a direct child of `Progman`, and there is no top-level `WorkerW` holding DefView or following it. The debug log on every run showed:
+
+```text
+desktop snapshot: ShellSnapshot { progman: 65900, defview: Some(65904), defview_parent: Some(65900), workerw_after_host: None }
+desktop host: Raised { progman: 65900, defview: 65904 }
+```
+
+This is the layout Windows 11 24H2 introduced. Older builds use the **Classic** layout: after `Progman` receives message `0x052C`, DefView moves into a top-level `WorkerW` and the wallpaper goes into the next top-level `WorkerW`. Napwall still supports Classic (`Host::Classic`), but it was not exercised on this machine.
+
+## Attach strategy used
+
+On the Raised layout each wallpaper window is a `WS_CHILD` of `Progman` with `WS_EX_LAYERED` (alpha 255 through `SetLayeredWindowAttributes`) and `WS_EX_NOACTIVATE`, placed in the z-order directly below `SHELLDLL_DefView`. The icons draw on top, and clicks on the desktop go to DefView as usual. A child of `Progman` that is not layered is not drawn at all on this layout.
+
+Windows only allows layered child windows for programs whose manifest says they support Windows 8 or later. Without one, `CreateWindowExW` failed with "The handle is invalid" (`0x80070006`). The crate therefore embeds `napwall.manifest` (declaring Windows 8, 8.1 and 10/11 support) through `build.rs` with `/MANIFEST:EMBED /MANIFESTINPUT`. Anyone copying this technique needs the same manifest.
+
+The planned fallback for the Raised layout (putting the window into a `WorkerW` inside `Progman`) was not needed and is not implemented.
+
+The wallpaper windows never show in Alt-Tab or on the taskbar: they are child windows, and the hidden controller window is a `WS_EX_TOOLWINDOW`. The probe counted 0 Alt-Tab candidates from Napwall on every run.
+
+## Swap chain kind
+
+**HWND flip-model.** One D3D11 device on one render thread, and one `CreateSwapChainForHwnd` swap chain per monitor window (`DXGI_SWAP_EFFECT_FLIP_DISCARD`, 2 buffers). It presents correctly into the layered child of `Progman`, so the DirectComposition fallback was not needed.
+
+The render thread presents with `Present(0, 0)` and paces itself with a high-resolution waitable timer. With sync interval 1, a slower monitor's swap chain would block the one thread and drag the faster monitor down. In windowed flip mode, sync interval 0 does not tear, because DWM shows the newest frame at each monitor's vblank. The timer is cancelled when nothing needs to tick, so an idle wallpaper causes no wakeups.
+
+Each wallpaper window is created hidden and only shown after its first successful present, so a new window never flashes black or white.
+
+## Restore on exit
+
+`repaint_desktop()` alone left a clean desktop on every monitor. It calls `RedrawWindow` (invalidate, erase, all children, update now) on `Progman` and on every top-level `WorkerW`. On a normal exit Napwall stops the render thread, destroys every wallpaper window and then repaints. After `taskkill /im napwall.exe` (a normal close, not `/f`), the probe found the normal wallpaper on both monitors with nothing stale left (Tasks 3, 4 and 5).
+
+For the cases where Napwall cannot run its normal exit:
+
+- **Crash.** A panic hook and an unhandled-exception filter call `emergency_restore()`, which hides this process's `NapwallWallpaper` windows under `Progman`/`WorkerW` and repaints. Windows then destroys the windows when the process ends.
+- **Hard kill** (Task Manager → End task). Nothing can run, so a frozen frame may stay until something repaints the desktop. On the next start, Napwall calls `repaint_desktop()` before attaching, which clears it.
+- **Logoff or shutdown.** `WM_ENDSESSION` runs the normal exit sequence synchronously, before the session ends.
+- **Explorer restart.** Explorer's death destroys the wallpaper windows. Napwall drops its surfaces and attaches again when Explorer broadcasts `TaskbarCreated`.
+
+## Monitors
+
+Napwall creates one wallpaper window and one swap chain per monitor, all on the one D3D11 device. Monitors are identified by their GDI device name. Layout tested (laptop docked, external monitor primary):
+
+| Device | Monitor | Rect (physical px, virtual screen) | Scaling | Refresh |
+| --- | --- | --- | --- | --- |
+| `\\.\DISPLAY1` | laptop panel | (−2880, 0) to (0, 1800), 2880×1800 | 200% | 120 Hz |
+| `\\.\DISPLAY2` | external, primary | (0, 0) to (1920, 1080), 1920×1080 | 100% | 240 Hz |
+
+The process is per-monitor-DPI-aware (v2), so all sizes are physical pixels. The 200% panel's window was exactly its physical size: the log reported a client size of 2880×1800 (not 1440×900), and the external's window was 1920×1080. Because the panel sits left of the primary, `Progman`'s client origin is (−2880, 0), and each window's rect is converted into `Progman` client coordinates before it is placed. The probe found the pattern at all 64 sample points on each monitor, so neither window is offset or short.
+
+The external monitor reports 240 Hz. The render thread ticks at the fastest drawing monitor's refresh, so the test pattern presents at 240 Hz on both monitors. The FPS cap and the measurements in later milestones cover what that costs.
+
+Display changes (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_SETTINGCHANGE` for the work area or the wallpaper) start a 300 ms one-shot debounce timer. When it fires, Napwall compares the monitors it has with the current ones: a monitor that is gone loses its window, a new one gets a window, a changed size or refresh rate resizes that monitor's swap chain, and every remaining window is moved, because `Progman`'s client origin shifts when a monitor left of or above the primary comes or goes. If the host itself is no longer valid, Napwall attaches from scratch. With no monitors at all, no window and no surface is left, and the render timer stays cancelled.
+
+What the agent checked without disturbing the desktop: posting `TaskbarCreated` to Napwall's own controller window gave a full re-attach with new surfaces on both monitors and the pattern back on both. Posting `WM_DISPLAYCHANGE` gave "layout changed: []" (no changes) with the pattern still on both. A second copy of Napwall exited on its own with code 0 after 55 ms, and the first copy kept drawing. Real hot-plug, lid close, Explorer restarts and scaling changes disturb the desktop session, so the owner checks them by hand at the Milestone 0 gate.
+
+## Known gaps
+
+- The Classic layout (DefView in a top-level `WorkerW`) is implemented but untested; this machine only has the Raised layout. Windows 10 is untested.
+- After a hard kill, the last frame can stay on screen until Napwall starts again or something else repaints the desktop.
+- A panic on the UI thread in a release build aborts the process right after `emergency_restore()` queues the hides, so the cleanup then relies on Windows destroying the windows when the process ends.
+- After an Explorer restart, `TaskbarCreated` could arrive before DefView exists. Napwall then stays detached until the next `TaskbarCreated` or display change.
+- The test pattern runs at the fastest monitor's refresh rate (240 Hz here), without an FPS cap.
+- The probe cannot see desktop icons on this machine, so the icons being on top of the wallpaper was checked by hand.

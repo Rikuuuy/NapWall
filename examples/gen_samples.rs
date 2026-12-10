@@ -1,6 +1,8 @@
 //! Writes license-free sample media to `target/samples/`:
-//! `sample.gif`, 480×270, a 48×48 magenta square moving left to right over the test-pattern blue.
-//! The colors are the test-pattern colors, so `scripts/probe-desktop.ps1 -Expect pattern` sees it.
+//! `sample.gif`, 480×270, a 48×48 magenta square moving left to right over the test-pattern blue;
+//! `sample-1080p.mp4`, 1920×1080 H.264 at 30 fps for 10 s, a 64-px magenta bar moving left to right over the
+//! same blue, plus a copy at `with space/sample 1080p.mp4` for path handling tests.
+//! The colors are the test-pattern colors, so `scripts/probe-desktop.ps1 -Expect pattern` sees them.
 
 use std::borrow::Cow;
 use std::fs::{self, File};
@@ -8,6 +10,9 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use gif::{Encoder, Frame, Repeat};
+use napwall::platform::com::ComGuard;
+use napwall::platform::mf::MfRuntime;
+use napwall::platform::mf_encode::write_test_mp4;
 
 const WIDTH: u16 = 480;
 const HEIGHT: u16 = 270;
@@ -24,6 +29,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = dir.join("sample.gif");
     write_gif(&path)?;
     println!("wrote {}", path.display());
+
+    let _com = ComGuard::init_mta()?;
+    let _mf = MfRuntime::start()?;
+    let mp4 = dir.join("sample-1080p.mp4");
+    write_test_mp4(&mp4, 1920, 1080, 30, 10)?;
+    println!("wrote {}", mp4.display());
+    let spaced_dir = dir.join("with space");
+    fs::create_dir_all(&spaced_dir)?;
+    let spaced = spaced_dir.join("sample 1080p.mp4");
+    fs::copy(&mp4, &spaced)?;
+    println!("wrote {}", spaced.display());
     Ok(())
 }
 

@@ -1,9 +1,11 @@
 //! Napwall: a lightweight animated MP4/GIF wallpaper for Windows.
-
 #![deny(unsafe_code)]
-
 #[allow(unsafe_code)]
 pub mod platform;
+
+mod app;
+pub mod args;
+pub mod geom;
 
 /// Prints `napwall: <msg>` to stderr in debug builds; does nothing in release builds.
 #[macro_export]
@@ -17,5 +19,5 @@ macro_rules! diag {
 
 /// Runs the app and returns the process exit code.
 pub fn run() -> i32 {
-    0
+    app::run()
 }

@@ -1,0 +1,205 @@
+//! Finding the window behind the desktop icons that the wallpaper attaches to.
+
+use std::fmt;
+
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, POINT, TRUE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, SMTO_NORMAL, SendMessageTimeoutW,
+};
+use windows::core::{BOOL, w};
+
+use crate::diag;
+
+/// Explorer's undocumented "spawn the wallpaper WorkerW" message.
+const SPAWN_WORKERW: u32 = 0x052C;
+
+/// The desktop windows that matter for attaching, as raw handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShellSnapshot {
+    pub progman: isize,
+    pub defview: Option<isize>,
+    pub defview_parent: Option<isize>,
+    pub workerw_after_host: Option<isize>,
+}
+
+/// Where the wallpaper windows go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Host {
+    /// Windows 11 24H2+: `SHELLDLL_DefView` is a child of `Progman`; the wallpaper is a
+    /// layered child of `Progman` directly below DefView.
+    Raised { progman: isize, defview: isize },
+    /// Older builds: DefView lives in a top-level `WorkerW`; the wallpaper goes into the
+    /// next top-level `WorkerW`.
+    Classic { workerw: isize },
+}
+
+impl Host {
+    /// The window the wallpaper windows are children of.
+    pub(crate) fn parent(&self) -> HWND {
+        match *self {
+            Host::Raised { progman, .. } => hwnd(progman),
+            Host::Classic { workerw } => hwnd(workerw),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AttachError {
+    NoDesktop,
+    Win32(windows::core::Error),
+}
+
+impl fmt::Display for AttachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AttachError::NoDesktop => f.write_str(
+                "Napwall couldn't find the Windows desktop. It will try again when Explorer restarts.",
+            ),
+            AttachError::Win32(e) => write!(f, "Windows error while attaching the wallpaper: {e}"),
+        }
+    }
+}
+
+impl From<windows::core::Error> for AttachError {
+    fn from(e: windows::core::Error) -> Self {
+        AttachError::Win32(e)
+    }
+}
+
+/// Picks the attach strategy from a snapshot of the desktop window tree.
+pub fn choose_host(s: &ShellSnapshot) -> Option<Host> {
+    match (s.defview, s.defview_parent) {
+        (Some(defview), Some(parent)) if parent == s.progman => {
+            Some(Host::Raised { progman: s.progman, defview })
+        }
+        (Some(_), Some(_)) => s.workerw_after_host.map(|workerw| Host::Classic { workerw }),
+        _ => None,
+    }
+}
+
+/// Asks Explorer to prepare the wallpaper layer, then finds the host window.
+pub fn find_host() -> Result<Host, AttachError> {
+    let progman = unsafe { FindWindowW(w!("Progman"), None) }.map_err(|_| AttachError::NoDesktop)?;
+    unsafe {
+        SendMessageTimeoutW(progman, SPAWN_WORKERW, WPARAM(0xD), LPARAM(0x1), SMTO_NORMAL, 1000, None);
+        SendMessageTimeoutW(progman, SPAWN_WORKERW, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None);
+    }
+
+    let (defview, defview_parent) =
+        match unsafe { FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) } {
+            Ok(dv) => (Some(dv), Some(progman)),
+            Err(_) => match workerw_with_defview() {
+                Some((workerw, dv)) => (Some(dv), Some(workerw)),
+                None => (None, None),
+            },
+        };
+    let workerw_after_host = defview_parent
+        .and_then(|host| unsafe { FindWindowExW(None, Some(host), w!("WorkerW"), None) }.ok());
+
+    let snapshot = ShellSnapshot {
+        progman: raw(progman),
+        defview: defview.map(raw),
+        defview_parent: defview_parent.map(raw),
+        workerw_after_host: workerw_after_host.map(raw),
+    };
+    diag!("desktop snapshot: {snapshot:?}");
+    let host = choose_host(&snapshot).ok_or(AttachError::NoDesktop)?;
+    diag!("desktop host: {host:?}");
+    Ok(host)
+}
+
+/// The screen position of the host's client-area origin.
+pub fn host_client_origin(host: &Host) -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    let _ = unsafe { ClientToScreen(host.parent(), &mut p) };
+    (p.x, p.y)
+}
+
+/// Makes Explorer redraw the normal wallpaper on every monitor.
+pub fn repaint_desktop() {
+    let flags = RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW;
+    if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), None) } {
+        let _ = unsafe { RedrawWindow(Some(progman), None, None, flags) };
+    }
+    let mut workerws: Vec<HWND> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(collect_workerw), LPARAM(&mut workerws as *mut Vec<HWND> as isize)) };
+    for w in workerws {
+        let _ = unsafe { RedrawWindow(Some(w), None, None, flags) };
+    }
+}
+
+/// The first top-level `WorkerW` that contains `SHELLDLL_DefView`, with that DefView.
+fn workerw_with_defview() -> Option<(HWND, HWND)> {
+    let mut found: Option<(HWND, HWND)> = None;
+    // EnumWindows reports an error when the callback stops early; that is the success case.
+    let _ = unsafe { EnumWindows(Some(find_defview_workerw), LPARAM(&mut found as *mut _ as isize)) };
+    found
+}
+
+unsafe extern "system" fn find_defview_workerw(window: HWND, lparam: LPARAM) -> BOOL {
+    if !class_is(window, "WorkerW") {
+        return TRUE;
+    }
+    match unsafe { FindWindowExW(Some(window), None, w!("SHELLDLL_DefView"), None) } {
+        Ok(dv) => {
+            let found = unsafe { &mut *(lparam.0 as *mut Option<(HWND, HWND)>) };
+            *found = Some((window, dv));
+            FALSE
+        }
+        Err(_) => TRUE,
+    }
+}
+
+unsafe extern "system" fn collect_workerw(window: HWND, lparam: LPARAM) -> BOOL {
+    if class_is(window, "WorkerW") {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+        list.push(window);
+    }
+    TRUE
+}
+
+pub(crate) fn class_is(window: HWND, class: &str) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(window, &mut buf) };
+    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == class
+}
+
+fn raw(h: HWND) -> isize {
+    h.0 as isize
+}
+
+fn hwnd(raw: isize) -> HWND {
+    HWND(raw as *mut core::ffi::c_void)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raised_layout_when_defview_is_child_of_progman() {
+        let s = ShellSnapshot { progman: 10, defview: Some(20), defview_parent: Some(10), workerw_after_host: Some(40) };
+        assert_eq!(choose_host(&s), Some(Host::Raised { progman: 10, defview: 20 }));
+    }
+
+    #[test]
+    fn classic_layout_uses_workerw_after_icon_host() {
+        let s = ShellSnapshot { progman: 10, defview: Some(20), defview_parent: Some(30), workerw_after_host: Some(40) };
+        assert_eq!(choose_host(&s), Some(Host::Classic { workerw: 40 }));
+    }
+
+    #[test]
+    fn classic_layout_without_sibling_workerw_has_no_host() {
+        let s = ShellSnapshot { progman: 10, defview: Some(20), defview_parent: Some(30), workerw_after_host: None };
+        assert_eq!(choose_host(&s), None);
+    }
+
+    #[test]
+    fn missing_defview_has_no_host() {
+        let s = ShellSnapshot { progman: 10, defview: None, defview_parent: None, workerw_after_host: None };
+        assert_eq!(choose_host(&s), None);
+    }
+}

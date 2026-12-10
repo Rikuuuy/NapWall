@@ -46,6 +46,9 @@ pub enum RenderCmd {
     Play,
     Pause,
     SetFpsCap(FpsCap),
+    /// `false` skips that surface on every tick; `true` draws its current frame once right away
+    /// (also while paused, so an uncovered monitor never shows a stale frame).
+    SetDrawing { id: SurfaceId, drawing: bool },
     Shutdown,
     /// Internal: the Media Engine reported on the video opened as `load_id`.
     Video { load_id: u64, event: VideoEvent },
@@ -337,6 +340,14 @@ impl Renderer {
                 }
             }
             RenderCmd::SetFpsCap(cap) => self.cap = cap,
+            RenderCmd::SetDrawing { id, drawing } => {
+                let Some((_, slot)) = self.surfaces.iter_mut().find(|(i, _)| *i == id) else { return true };
+                slot.drawing = drawing;
+                if drawing {
+                    let failures = self.draw(Some(id));
+                    self.handle_failures(failures, true);
+                }
+            }
             RenderCmd::Shutdown => {
                 self.surfaces.clear();
                 return false;

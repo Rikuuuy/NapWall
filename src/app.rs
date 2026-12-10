@@ -9,7 +9,8 @@ use crate::diag;
 use crate::layout::{LayoutAction, MonitorChange, layout_action, monitor_changes};
 use crate::media::{MediaError, display_name, media_kind};
 use crate::menu::MenuCommand;
-use crate::pause::{PauseState, PauseToggles, status_text};
+use crate::occlusion::{coverage, is_fullscreen, notification_state_is_fullscreen};
+use crate::pause::{AutoReason, PauseState, PauseToggles, status_text};
 use crate::platform::com::ComGuard;
 use crate::platform::desktop::{AttachError, Host, HostWatch, find_host, host_is_valid, repaint_desktop, watch_host};
 use crate::platform::dialog::{pick_media_file, show_error};
@@ -18,6 +19,7 @@ use crate::platform::process::{
     install_console_handler, install_crash_handlers, set_dpi_awareness, signal_cleanup_done, single_instance,
 };
 use crate::platform::tray::{Tray, TrayMenuState};
+use crate::platform::watch::{self, Watchers};
 use crate::platform::window::{Ui, UiEvent, WallpaperWindow, WindowHandle};
 use crate::render::{RenderCmd, RenderEvent, RenderHandle, SurfaceId};
 use crate::startup::{StartupFile, resolve_startup_file};
@@ -27,6 +29,8 @@ struct Wall {
     id: SurfaceId,
     monitor: MonitorInfo,
     window: WallpaperWindow,
+    /// False while the monitor is fully covered; mirrors the render surface's flag.
+    drawing: bool,
 }
 
 impl Wall {
@@ -43,10 +47,15 @@ struct App {
     /// The controller window: owner of dialogs and the tray menu.
     ui: WindowHandle,
     tray: Option<Tray>,
+    /// Session, power and window-event registrations; `None` if installing them failed.
+    watchers: Option<Watchers>,
     config: Config,
     /// Where `config` is saved; `None` when `APPDATA` is not set.
     config_path: Option<PathBuf>,
     pause: PauseState,
+    /// The last session-lock and power-source states, for the `reevaluate:` log line.
+    locked: bool,
+    on_battery: bool,
     /// Whether `Play` (rather than `Pause`) was the last command sent; the render thread starts paused.
     playing: bool,
     /// The file the render thread plays, once it reported `Loaded`.
@@ -96,12 +105,16 @@ pub fn run() -> i32 {
     let pause = PauseState::new(toggles(&config));
     // Without Explorer there is no tray yet; `TaskbarCreated` adds it later.
     let tray = Tray::add(ui.handle(), &status_text(&pause, None)).map_err(|e| diag!("tray icon failed: {e}")).ok();
+    let watchers = watch::install(ui.handle()).map_err(|e| diag!("auto-pause watchers failed: {e}")).ok();
     let mut app = App {
         ui: ui.handle(),
         tray,
+        watchers,
         config,
         config_path,
         pause,
+        locked: false,
+        on_battery: false,
         playing: false,
         current: None,
         render: Some(render),
@@ -125,7 +138,9 @@ pub fn run() -> i32 {
             StartupFile::Idle => {}
         }
     }
-    app.apply_pause();
+    // The first power notification arrives in the message loop; this is the state until then.
+    app.set_on_battery(watch::on_battery());
+    app.reevaluate();
     let result = ui.run(|event| match event {
         UiEvent::Render => app.on_render(),
         UiEvent::TaskbarCreated => app.on_taskbar_created(),
@@ -133,7 +148,20 @@ pub fn run() -> i32 {
         UiEvent::LayoutChanged => app.on_layout_changed(),
         UiEvent::TrayMenuRequested => app.on_tray_menu(),
         UiEvent::Close | UiEvent::EndSession => app.exit(),
-        _ => {}
+        UiEvent::Reevaluate => app.reevaluate(),
+        UiEvent::ForegroundChanged => {
+            if let Some(w) = &mut app.watchers {
+                w.track_foreground();
+            }
+            app.reevaluate();
+        }
+        UiEvent::SessionLock(locked) => app.on_session_lock(locked),
+        UiEvent::PowerSource { on_battery } => {
+            app.set_on_battery(on_battery);
+            app.apply_pause();
+        }
+        // A lost device is caught at the next present.
+        UiEvent::Resumed => app.on_layout_changed(),
     });
     if let Err(e) = result {
         diag!("message loop failed: {e}");
@@ -168,6 +196,59 @@ impl App {
             let name = self.current.as_deref().map(display_name);
             tray.set_tooltip(&status_text(&self.pause, name.as_deref()));
         }
+    }
+
+    /// Recomputes fullscreen and per-monitor coverage. A covered monitor stops drawing while
+    /// the others keep playing; playback pauses only when every monitor is covered or another
+    /// condition holds. Fullscreen on any monitor pauses all of them.
+    fn reevaluate(&mut self) {
+        watch::clear_pending();
+        let fullscreen = self.config.pause_on_fullscreen
+            && (notification_state_is_fullscreen(watch::notification_state())
+                || watch::foreground().is_some_and(|(w, m)| is_fullscreen(&w, m)));
+        let (per_monitor, all_covered) = if self.config.pause_when_covered {
+            let works: Vec<_> = self.walls.iter().map(|w| w.monitor.work).collect();
+            let c = coverage(&works, &watch::snapshot_windows());
+            (c.per_monitor, c.all)
+        } else {
+            (vec![false; self.walls.len()], false)
+        };
+        let mut changed = Vec::new();
+        for (wall, &covered) in self.walls.iter_mut().zip(&per_monitor) {
+            if wall.drawing == covered {
+                wall.drawing = !covered;
+                changed.push((wall.id, wall.drawing));
+            }
+        }
+        for (id, drawing) in changed {
+            self.send(RenderCmd::SetDrawing { id, drawing });
+        }
+        self.pause.set_condition(AutoReason::Fullscreen, fullscreen);
+        self.pause.set_condition(AutoReason::Covered, all_covered);
+        self.apply_pause();
+        let covered: Vec<String> =
+            self.walls.iter().zip(&per_monitor).map(|(w, c)| format!("{}={c}", w.monitor.device)).collect();
+        diag!(
+            "reevaluate: fullscreen={fullscreen} covered=[{}] all_covered={all_covered} locked={} battery={} play={}",
+            covered.join(", "),
+            self.locked,
+            self.on_battery,
+            self.playing
+        );
+    }
+
+    fn on_session_lock(&mut self, locked: bool) {
+        self.locked = locked;
+        self.pause.set_condition(AutoReason::Locked, locked);
+        self.apply_pause();
+        if !locked {
+            self.reevaluate();
+        }
+    }
+
+    fn set_on_battery(&mut self, on_battery: bool) {
+        self.on_battery = on_battery;
+        self.pause.set_condition(AutoReason::OnBattery, on_battery);
     }
 
     fn menu_state(&self) -> TrayMenuState {
@@ -218,7 +299,7 @@ impl App {
         let f = field(&mut self.config);
         *f = !*f;
         self.pause.set_toggles(toggles(&self.config));
-        self.apply_pause();
+        self.reevaluate();
         self.save();
     }
 
@@ -234,6 +315,7 @@ impl App {
             }
         }
         let _ = self.reattach();
+        self.reevaluate();
     }
 
     fn on_render(&mut self) {
@@ -273,7 +355,7 @@ impl App {
         let Some(host) = &self.host else { return };
         match WallpaperWindow::create_attached(host, monitor.rect) {
             Ok(window) => {
-                let wall = Wall { id: SurfaceId(self.next_id), monitor, window };
+                let wall = Wall { id: SurfaceId(self.next_id), monitor, window, drawing: true };
                 self.next_id += 1;
                 let size = wall.window.client_size();
                 diag!("{}: rect {:?}, window client {:?}", wall.monitor.device, wall.monitor.rect, size);
@@ -348,6 +430,8 @@ impl App {
             }
             LayoutAction::Reposition => self.reposition(),
         }
+        // A new monitor's coverage is known at once.
+        self.reevaluate();
     }
 
     /// Follows plugged, unplugged and resized monitors, then moves every window, because
@@ -396,6 +480,7 @@ impl App {
     /// repainted and the tray icon removed. Runs synchronously for `EndSession`, before
     /// Windows ends the session.
     fn exit(&mut self) {
+        self.watchers = None;
         self.watch = None;
         if let Some(r) = self.render.take() {
             r.shutdown();

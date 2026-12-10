@@ -9,6 +9,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+use windows::Win32::System::SystemServices::GUID_ACDC_POWER_SOURCE;
 use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GWLP_USERDATA,
@@ -17,8 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SET_WINDOW_POS_FLAGS,
     TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
-    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_QUERYENDSESSION,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WNDPROC, WS_CHILD, PBT_APMRESUMEAUTOMATIC,
+    PBT_POWERSETTINGCHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -30,6 +33,7 @@ pub const WM_APP_RENDER: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_REEVALUATE: u32 = WM_APP + 3;
 pub const WM_APP_WALLPAPER_DESTROYED: u32 = WM_APP + 4;
+pub const WM_APP_FOREGROUND: u32 = WM_APP + 5;
 
 /// `GWLP_USERDATA` marker set by `WallpaperWindow::destroy` before `DestroyWindow`.
 const DESTROYING: isize = 1;
@@ -207,6 +211,46 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             push_event(UiEvent::WallpaperDestroyed);
             LRESULT(0)
         }
+        WM_APP_REEVALUATE => {
+            push_event(UiEvent::Reevaluate);
+            LRESULT(0)
+        }
+        WM_APP_FOREGROUND => {
+            push_event(UiEvent::ForegroundChanged);
+            LRESULT(0)
+        }
+        WM_WTSSESSION_CHANGE => {
+            let event = match wparam.0 as u32 {
+                WTS_SESSION_LOCK => Some(UiEvent::SessionLock(true)),
+                WTS_SESSION_UNLOCK => Some(UiEvent::SessionLock(false)),
+                _ => None,
+            };
+            if let Some(e) = event {
+                push_event(e);
+                dispatch_events();
+            }
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            let event = match wparam.0 as u32 {
+                PBT_POWERSETTINGCHANGE => {
+                    // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a POWERBROADCAST_SETTING.
+                    let setting = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+                    (setting.PowerSetting == GUID_ACDC_POWER_SOURCE && setting.DataLength >= 4).then(|| {
+                        // 0 = AC, 1 = battery, 2 = short-term UPS.
+                        let value = unsafe { std::ptr::read_unaligned(setting.Data.as_ptr() as *const u32) };
+                        UiEvent::PowerSource { on_battery: value != 0 }
+                    })
+                }
+                PBT_APMRESUMEAUTOMATIC => Some(UiEvent::Resumed),
+                _ => None,
+            };
+            if let Some(e) = event {
+                push_event(e);
+                dispatch_events();
+            }
+            LRESULT(1)
+        }
         WM_APP_TRAY => {
             // NOTIFYICON_VERSION_4: the event is in LOWORD(lParam).
             let event = (lparam.0 as u32) & 0xFFFF;
@@ -257,6 +301,14 @@ pub(crate) fn request_layout_check() {
     let controller = CONTROLLER.load(Ordering::SeqCst);
     if controller != 0 {
         arm_layout_debounce(WindowHandle(controller).hwnd());
+    }
+}
+
+/// Posts `msg` to the controller, if it exists.
+pub(crate) fn post_to_controller(msg: u32) {
+    let controller = CONTROLLER.load(Ordering::SeqCst);
+    if controller != 0 {
+        let _ = unsafe { PostMessageW(Some(WindowHandle(controller).hwnd()), msg, WPARAM(0), LPARAM(0)) };
     }
 }
 

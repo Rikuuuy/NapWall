@@ -1,9 +1,9 @@
 //! Enumerating monitors in physical pixels.
 
-use windows::Win32::Foundation::{LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC,
-    HMONITOR, MONITORINFO, MONITORINFOEXW,
+    HMONITOR, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, PCWSTR};
@@ -31,12 +31,28 @@ pub fn all_monitors() -> Vec<MonitorInfo> {
     out
 }
 
+/// The monitor that `hwnd` is mostly on, or `None` when it is on none.
+pub fn monitor_for_window(hwnd: isize) -> Option<MonitorInfo> {
+    let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut core::ffi::c_void), MONITOR_DEFAULTTONULL) };
+    if monitor.is_invalid() {
+        return None;
+    }
+    monitor_info(monitor)
+}
+
 unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, lparam: LPARAM) -> BOOL {
     let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorInfo>) };
+    if let Some(m) = monitor_info(monitor) {
+        out.push(m);
+    }
+    TRUE
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MonitorInfo> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     if !unsafe { GetMonitorInfoW(monitor, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO) }.as_bool() {
-        return TRUE;
+        return None;
     }
     let len = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
     let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
@@ -49,14 +65,13 @@ unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, lpara
             0
         };
     let mi = &info.monitorInfo;
-    out.push(MonitorInfo {
+    Some(MonitorInfo {
         device: String::from_utf16_lossy(&info.szDevice[..len]),
         primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0,
         rect: rect(mi.rcMonitor),
         work: rect(mi.rcWork),
         refresh_hz,
-    });
-    TRUE
+    })
 }
 
 fn rect(r: RECT) -> Rect {

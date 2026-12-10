@@ -9,4 +9,5 @@ pub mod monitor;
 pub mod process;
 pub mod tray;
 pub mod wait;
+pub mod watch;
 pub mod window;

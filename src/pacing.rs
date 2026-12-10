@@ -2,14 +2,21 @@
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// The user's frame-rate cap. `Source` follows the source and the display.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FpsCap {
     #[default]
+    #[serde(rename = "source")]
     Source,
+    #[serde(rename = "15")]
     Fps15,
+    #[serde(rename = "24")]
     Fps24,
+    #[serde(rename = "30")]
     Fps30,
+    #[serde(rename = "60")]
     Fps60,
 }
 

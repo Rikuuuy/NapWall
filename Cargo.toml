@@ -9,6 +9,8 @@ repository = "https://github.com/rikuuuy/napwall"
 
 [dependencies]
 gif = "0.14"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 # Already built as part of `windows`; listed because `#[implement]` expands to `::windows_core` paths.
 windows-core = "0.101"
 windows = { version = "0.101", features = [

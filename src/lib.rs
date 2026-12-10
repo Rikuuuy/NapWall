@@ -5,6 +5,7 @@ pub mod platform;
 
 mod app;
 pub mod args;
+pub mod config;
 pub mod fit;
 pub mod geom;
 pub mod layout;

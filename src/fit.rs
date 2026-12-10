@@ -1,7 +1,10 @@
 //! Fit-mode math: where a source frame lands on one monitor surface.
+use serde::{Deserialize, Serialize};
+
 use crate::geom::{Rect, Size};
 /// How a source frame is fitted to a monitor surface.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FitMode {
     /// Cover the whole surface, cropping the source to keep its aspect ratio.
     #[default]

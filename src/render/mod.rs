@@ -199,6 +199,7 @@ fn render_thread(
         gif_due: None,
         last_present: Duration::ZERO,
         video_due: None,
+        play_sent: None,
         events,
         notify,
     };
@@ -279,6 +280,8 @@ struct Renderer {
     last_present: Duration,
     /// Video under an FPS cap: when the next frame may be shown; `None` shows the next one.
     video_due: Option<Instant>,
+    /// Debug log only: when `Play` arrived, until the first new video frame after it.
+    play_sent: Option<Instant>,
     events: EventQueue,
     notify: WindowHandle,
 }
@@ -334,6 +337,8 @@ impl Renderer {
                 self.playing = true;
                 self.clock.resume(now);
                 self.video_due = None;
+                self.play_sent = Some(now);
+                diag!("Play");
                 if let Source::Video(v) = &self.source {
                     v.player.play();
                 }
@@ -341,6 +346,7 @@ impl Renderer {
             RenderCmd::Pause => {
                 self.playing = false;
                 self.clock.pause(now);
+                diag!("Pause");
                 if let Source::Video(v) = &self.source {
                     v.player.pause();
                 }
@@ -461,6 +467,9 @@ impl Renderer {
                 let now = Instant::now();
                 if v.player.on_video_stream_tick() && video_frame_due(now, self.video_due, self.video_poll()) {
                     self.video_due = next_video_due(now, self.video_due, self.cap);
+                    if let Some(sent) = self.play_sent.take() {
+                        diag!("first video frame {} ms after Play", sent.elapsed().as_millis());
+                    }
                     let failures = self.draw(None);
                     self.handle_failures(failures, true);
                 }
@@ -561,6 +570,7 @@ impl Renderer {
             }
         }
         for id in first {
+            diag!("first frame presented on {id:?}");
             self.push(RenderEvent::FramePresented(id));
         }
         failures

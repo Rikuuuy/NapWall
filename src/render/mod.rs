@@ -15,8 +15,8 @@ use crate::diag;
 use crate::fit::{FitMode, place};
 use crate::geom::{Rect, Size};
 use crate::media::gif::{Advance, GifPlayer};
-use crate::media::{MediaError, MediaKind, display_name, media_kind};
-use crate::pacing::{FpsCap, PlaybackClock, gif_wake_after, video_tick_interval};
+use crate::media::{MediaError, MediaKind, display_name, is_heavy_video, media_kind};
+use crate::pacing::{FpsCap, PlaybackClock, gif_wake_after, next_video_due, video_frame_due, video_tick_interval};
 use crate::platform::com::ComGuard;
 use crate::platform::d3d::{Blitter, Gpu, PresentError, Surface, classify_present_error};
 use crate::platform::mf::{MfRuntime, VideoEvent, VideoPlayer};
@@ -63,6 +63,8 @@ pub enum RenderEvent {
     SurfaceLost(SurfaceId),
     /// The file is now the current source.
     Loaded(PathBuf),
+    /// The video just loaded is heavier than Napwall's targets; it plays anyway.
+    HeavyVideo { path: PathBuf, size: Size, fps: Option<f64> },
     /// The file could not be played; the previous source keeps playing.
     LoadFailed(PathBuf, MediaError),
     /// The current video stopped with an error; its last frame stays on screen.
@@ -196,6 +198,7 @@ fn render_thread(
         deadline: None,
         gif_due: None,
         last_present: Duration::ZERO,
+        video_due: None,
         events,
         notify,
     };
@@ -274,6 +277,8 @@ struct Renderer {
     gif_due: Option<Duration>,
     /// GIF: playback time of the last present.
     last_present: Duration,
+    /// Video under an FPS cap: when the next frame may be shown; `None` shows the next one.
+    video_due: Option<Instant>,
     events: EventQueue,
     notify: WindowHandle,
 }
@@ -328,6 +333,7 @@ impl Renderer {
             RenderCmd::Play => {
                 self.playing = true;
                 self.clock.resume(now);
+                self.video_due = None;
                 if let Source::Video(v) = &self.source {
                     v.player.play();
                 }
@@ -339,7 +345,10 @@ impl Renderer {
                     v.player.pause();
                 }
             }
-            RenderCmd::SetFpsCap(cap) => self.cap = cap,
+            RenderCmd::SetFpsCap(cap) => {
+                self.cap = cap;
+                self.video_due = None;
+            }
             RenderCmd::SetDrawing { id, drawing } => {
                 let Some((_, slot)) = self.surfaces.iter_mut().find(|(i, _)| *i == id) else { return true };
                 slot.drawing = drawing;
@@ -404,9 +413,15 @@ impl Renderer {
                 video.player.pause();
             }
             let path = video.path.clone();
+            let fps = video.player.frame_rate();
+            diag!("frame rate {fps:?}");
             self.source = Source::Video(video);
             self.deadline = None;
-            self.push(RenderEvent::Loaded(path));
+            self.video_due = None;
+            self.push(RenderEvent::Loaded(path.clone()));
+            if is_heavy_video(native, fps) {
+                self.push(RenderEvent::HeavyVideo { path, size: native, fps });
+            }
             let failures = self.draw(None);
             self.handle_failures(failures, true);
             return;
@@ -441,9 +456,11 @@ impl Renderer {
                 self.handle_failures(failures, true);
             }
             Source::Gif(_) => self.gif_tick(),
-            // One decoded frame, copied to every drawing surface.
+            // One decoded frame, copied to every drawing surface, unless the cap skips it.
             Source::Video(ref v) => {
-                if v.player.on_video_stream_tick() {
+                let now = Instant::now();
+                if v.player.on_video_stream_tick() && video_frame_due(now, self.video_due, self.video_poll()) {
+                    self.video_due = next_video_due(now, self.video_due, self.cap);
                     let failures = self.draw(None);
                     self.handle_failures(failures, true);
                 }
@@ -630,8 +647,10 @@ impl Renderer {
             timer.arm(due.saturating_sub(self.clock.elapsed(Instant::now())));
             return;
         }
-        let fastest = self.surfaces.iter().filter(|(_, s)| s.drawing).map(|(_, s)| s.refresh_hz).max().unwrap_or(0);
-        let interval = video_tick_interval(self.cap, fastest);
+        let interval = match self.source {
+            Source::Video(_) => self.video_poll(),
+            _ => video_tick_interval(self.cap, self.fastest_refresh()),
+        };
         let now = Instant::now();
         let next = match self.deadline {
             Some(d) if fired => (d + interval).max(now),
@@ -640,6 +659,17 @@ impl Renderer {
         };
         timer.arm(next.saturating_duration_since(now));
         self.deadline = Some(next);
+    }
+
+    fn fastest_refresh(&self) -> u32 {
+        self.surfaces.iter().filter(|(_, s)| s.drawing).map(|(_, s)| s.refresh_hz).max().unwrap_or(0)
+    }
+
+    /// A video is polled at the fastest drawing refresh whatever the cap: the Media Engine stalls
+    /// for up to a second when `OnVideoStreamTick` comes slower than the video's frame rate.
+    /// The cap only limits which new frames are drawn (`video_frame_due`).
+    fn video_poll(&self) -> Duration {
+        video_tick_interval(FpsCap::Source, self.fastest_refresh())
     }
 
     fn push(&self, e: RenderEvent) {

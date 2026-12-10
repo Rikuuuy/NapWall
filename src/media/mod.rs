@@ -2,6 +2,8 @@
 pub mod gif;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use crate::geom::Size;
 /// The kinds of file Napwall plays, chosen by extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
@@ -52,6 +54,26 @@ pub fn media_kind(path: &Path) -> Result<MediaKind, MediaError> {
         _ => Err(MediaError::UnsupportedExtension { name: display_name(path) }),
     }
 }
+/// Most pixels per frame Napwall is built for: 2560×1600, which covers 1440p and 16:10 panels.
+pub const HEAVY_PIXELS: u64 = 2560 * 1600;
+/// Highest frame rate Napwall is built for, with slack for 60.0x rates.
+pub const HEAVY_FPS: f64 = 61.0;
+
+/// Whether a video is heavier than Napwall's targets (more than 2560×1600 pixels or above
+/// 60 FPS), so it may stutter and use more power. An unknown frame rate is not heavy.
+pub fn is_heavy_video(size: Size, fps: Option<f64>) -> bool {
+    u64::from(size.width) * u64::from(size.height) > HEAVY_PIXELS || fps.is_some_and(|f| f > HEAVY_FPS)
+}
+
+/// The non-blocking warning for a heavy video; playback goes on.
+pub fn heavy_video_message(name: &str, size: Size, fps: Option<f64>) -> String {
+    let rate = fps.map(|f| format!(" at {} FPS", f.round())).unwrap_or_default();
+    format!(
+        "\"{name}\" is {}\u{d7}{}{rate}. Videos this heavy may stutter and use more power. For smooth playback, convert it to 1080p or 1440p at 30\u{2013}60 FPS.",
+        size.width, size.height
+    )
+}
+
 /// The file name to show the user (lossy for names that aren't valid Unicode).
 pub fn display_name(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
@@ -69,6 +91,29 @@ mod tests {
         let e = media_kind(Path::new(r"C:\w\notes.txt")).unwrap_err();
         assert_eq!(e.to_string(), "Napwall can't play \"notes.txt\". Choose an .mp4 or .gif file.");
     }
+    fn size(width: u32, height: u32) -> Size {
+        Size { width, height }
+    }
+
+    #[test]
+    fn heavy_video_thresholds() {
+        // The owner's 3840x2194 @ 120 FPS file is heavy on both counts.
+        assert!(is_heavy_video(size(3840, 2194), Some(120.0)));
+        assert!(is_heavy_video(size(3840, 2160), Some(30.0)));
+        assert!(is_heavy_video(size(1920, 1080), Some(120.0)));
+        assert!(!is_heavy_video(size(1920, 1080), Some(60.0)));
+        assert!(!is_heavy_video(size(2560, 1600), Some(59.94)));
+        assert!(!is_heavy_video(size(2560, 1440), None));
+    }
+
+    #[test]
+    fn heavy_video_message_names_size_rate_and_advice() {
+        assert_eq!(
+            heavy_video_message("train.mp4", size(3840, 2194), Some(120.0)),
+            "\"train.mp4\" is 3840\u{d7}2194 at 120 FPS. Videos this heavy may stutter and use more power. For smooth playback, convert it to 1080p or 1440p at 30\u{2013}60 FPS."
+        );
+    }
+
     #[test]
     fn missing_extension_is_rejected() {
         assert_eq!(media_kind(Path::new("README")), Err(MediaError::UnsupportedExtension { name: "README".into() }));

@@ -11,10 +11,10 @@ use windows::Win32::Media::MediaFoundation::{
     IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, MF_E_TOPO_CODEC_NOT_FOUND,
     MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_ERR_ENCRYPTED,
     MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
-    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_MAJOR_TYPE, MF_VERSION, MFARGB, MFCreateAttributes,
-    MFCreateDXGIDeviceManager, MFMediaType_Audio, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoNormalizedRect,
+    MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, MF_MT_FRAME_RATE, MF_MT_MAJOR_TYPE, MF_VERSION, MFARGB, MFCreateAttributes,
+    MFCreateDXGIDeviceManager, MFMediaType_Audio, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoNormalizedRect,
 };
-use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToGUID};
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToGUID, PropVariantToUInt64};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BSTR, ComObject, HRESULT, Interface, implement};
 
@@ -159,6 +159,27 @@ impl VideoPlayer {
         let (mut width, mut height) = (0u32, 0u32);
         unsafe { self.engine.GetNativeVideoSize(Some(&mut width), Some(&mut height)) }.ok()?;
         (width > 0 && height > 0).then_some(Size { width, height })
+    }
+
+    /// The video stream's frame rate, when the file states one.
+    pub fn frame_rate(&self) -> Option<f64> {
+        let engine: IMFMediaEngineEx = self.engine.cast().ok()?;
+        for i in 0..unsafe { engine.GetNumberOfStreams() }.ok()? {
+            let Ok(mut major) = (unsafe { engine.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE) }) else { continue };
+            let is_video = unsafe { PropVariantToGUID(&major) }.is_ok_and(|g| g == MFMediaType_Video);
+            let _ = unsafe { PropVariantClear(&mut major) };
+            if !is_video {
+                continue;
+            }
+            let mut rate = unsafe { engine.GetStreamAttribute(i, &MF_MT_FRAME_RATE) }.ok()?;
+            let packed = unsafe { PropVariantToUInt64(&rate) };
+            let _ = unsafe { PropVariantClear(&mut rate) };
+            // Numerator in the high 32 bits, denominator in the low 32.
+            let packed = packed.ok()?;
+            let (num, den) = ((packed >> 32) as u32, packed as u32);
+            return (den > 0).then(|| f64::from(num) / f64::from(den));
+        }
+        None
     }
 
     pub fn play(&self) {

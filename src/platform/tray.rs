@@ -3,7 +3,7 @@ use std::cell::RefCell;
 
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -62,6 +62,19 @@ impl Tray {
         }
     }
 
+    /// Shows a warning notification from the icon without blocking; nothing waits for it.
+    pub fn notify_warning(&self, title: &str, text: &str) {
+        // A copy, so later tooltip updates don't show the notification again.
+        let mut data = *self.data.borrow();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        copy_wide(&mut data.szInfoTitle, title);
+        copy_wide(&mut data.szInfo, text);
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            diag!("tray notification failed");
+        }
+    }
+
     /// Adds the icon again after Explorer restarted (`TaskbarCreated`).
     pub fn readd(&self) {
         if let Err(e) = self.register() {
@@ -114,8 +127,14 @@ impl Drop for Tray {
 
 /// Copies `text` into `szTip`, cut to fit with its terminator.
 fn set_tip(data: &mut NOTIFYICONDATAW, text: &str) {
-    data.szTip = [0; 128];
-    for (dst, src) in data.szTip.iter_mut().zip(text.encode_utf16().take(127)) {
+    copy_wide(&mut data.szTip, text);
+}
+
+/// Copies `text` into a fixed UTF-16 buffer, cut to fit with its terminator.
+fn copy_wide(buf: &mut [u16], text: &str) {
+    buf.fill(0);
+    let room = buf.len().saturating_sub(1);
+    for (dst, src) in buf.iter_mut().zip(text.encode_utf16().take(room)) {
         *dst = src;
     }
 }

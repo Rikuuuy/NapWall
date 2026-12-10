@@ -7,7 +7,7 @@ use crate::args::parse_args;
 use crate::config::{Config, config_path, load_from, save_to};
 use crate::diag;
 use crate::layout::{LayoutAction, MonitorChange, layout_action, monitor_changes};
-use crate::media::{MediaError, display_name, media_kind};
+use crate::media::{MediaError, display_name, heavy_video_message, media_kind};
 use crate::menu::MenuCommand;
 use crate::occlusion::{coverage, is_fullscreen, notification_state_is_fullscreen};
 use crate::pause::{AutoReason, PauseState, PauseToggles, status_text};
@@ -60,6 +60,9 @@ struct App {
     playing: bool,
     /// The file the render thread plays, once it reported `Loaded`.
     current: Option<PathBuf>,
+    /// The last file picked from the tray; only it gets the heavy-video warning, not the
+    /// file restored at startup.
+    chosen: Option<PathBuf>,
     render: Option<RenderHandle>,
     host: Option<Host>,
     /// Wakes a layout check when Explorer adds or reorders windows under the host.
@@ -117,6 +120,7 @@ pub fn run() -> i32 {
         on_battery: false,
         playing: false,
         current: None,
+        chosen: None,
         render: Some(render),
         host: None,
         watch: None,
@@ -270,7 +274,10 @@ impl App {
                 if let Some(path) = pick_media_file(self.ui) {
                     match media_kind(&path) {
                         Err(e) => show_error(self.ui, &e.to_string()),
-                        Ok(_) => self.send(RenderCmd::Load(path)),
+                        Ok(_) => {
+                            self.chosen = Some(path.clone());
+                            self.send(RenderCmd::Load(path));
+                        }
                     }
                 }
             }
@@ -340,6 +347,14 @@ impl App {
                     self.current = Some(path);
                     self.save();
                     self.apply_pause();
+                }
+                RenderEvent::HeavyVideo { path, size, fps } => {
+                    if self.chosen.as_ref() == Some(&path)
+                        && let Some(tray) = &self.tray
+                    {
+                        let text = heavy_video_message(&display_name(&path), size, fps);
+                        tray.notify_warning("Napwall: heavy video", &text);
+                    }
                 }
                 // The render thread reports each failure once, not once per monitor.
                 RenderEvent::LoadFailed(_, e) | RenderEvent::PlaybackFailed(_, e) => {

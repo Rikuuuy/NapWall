@@ -45,6 +45,26 @@ pub fn min_frame_gap(cap: FpsCap) -> Duration {
     cap.fps().map_or(Duration::ZERO, |fps| Duration::from_nanos(1_000_000_000 / u64::from(fps)))
 }
 
+/// Video under a cap: whether a new decoded frame at `now` is shown, given when the next capped
+/// frame is due (`None`: show at once). A frame up to half a poll interval early still counts,
+/// so timer jitter never drops one.
+pub fn video_frame_due(now: Instant, due: Option<Instant>, poll: Duration) -> bool {
+    due.is_none_or(|d| now + poll / 2 >= d)
+}
+
+/// When the frame after one shown at `now` is due under `cap`; `None` without a cap. Keeps the
+/// cap's cadence, and after a stall starts again from `now` instead of bursting to catch up.
+pub fn next_video_due(now: Instant, due: Option<Instant>, cap: FpsCap) -> Option<Instant> {
+    let gap = min_frame_gap(cap);
+    if gap.is_zero() {
+        return None;
+    }
+    Some(match due {
+        Some(d) if d + gap > now => d + gap,
+        _ => now + gap,
+    })
+}
+
 /// Playback time at which to show the next GIF frame: when it is due, but not sooner than
 /// the cap allows after the last present.
 pub fn gif_wake_after(next_due: Duration, last_present: Duration, cap: FpsCap) -> Duration {
@@ -129,6 +149,42 @@ mod tests {
         assert_eq!(gif_wake_after(ms(20), ms(0), FpsCap::Source), ms(20));
         assert_eq!(gif_wake_after(ms(20), ms(0), FpsCap::Fps15), Duration::from_nanos(66_666_666));
         assert_eq!(gif_wake_after(ms(500), ms(0), FpsCap::Fps15), ms(500));
+    }
+
+    #[test]
+    fn video_cap_keeps_its_cadence() {
+        let t0 = Instant::now();
+        let poll = Duration::from_nanos(4_166_666);
+        // A 30 FPS source under a 24 FPS cap: frames every 33.3 ms, due every 41.7 ms.
+        let mut due = None;
+        let mut shown = 0;
+        for i in 0..30u32 {
+            let now = t0 + Duration::from_nanos(33_333_333) * i;
+            if video_frame_due(now, due, poll) {
+                due = next_video_due(now, due, FpsCap::Fps24);
+                shown += 1;
+            }
+        }
+        // One second of source: 24 shown, not the 15 a gap from the last shown frame gives.
+        assert_eq!(shown, 24);
+    }
+
+    #[test]
+    fn video_frame_a_little_early_is_shown() {
+        let t0 = Instant::now();
+        let poll = Duration::from_millis(8);
+        let due = Some(t0 + Duration::from_millis(16));
+        assert!(video_frame_due(t0 + Duration::from_millis(13), due, poll));
+        assert!(!video_frame_due(t0 + Duration::from_millis(11), due, poll));
+        assert!(video_frame_due(t0, None, poll));
+    }
+
+    #[test]
+    fn video_cap_restarts_after_a_stall_and_none_without_cap() {
+        let t0 = Instant::now();
+        let late = t0 + Duration::from_secs(1);
+        assert_eq!(next_video_due(late, Some(t0), FpsCap::Fps15), Some(late + Duration::from_nanos(66_666_666)));
+        assert_eq!(next_video_due(t0, None, FpsCap::Source), None);
     }
 
     #[test]

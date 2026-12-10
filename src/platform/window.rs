@@ -232,6 +232,7 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
+            crate::diag!("WM_POWERBROADCAST {:#x}", wparam.0);
             let event = match wparam.0 as u32 {
                 PBT_POWERSETTINGCHANGE => {
                     // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a POWERBROADCAST_SETTING.

@@ -6,8 +6,10 @@ use windows::Win32::Foundation::{FALSE, HWND, LPARAM, POINT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, SMTO_NORMAL, SendMessageTimeoutW,
+    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowThreadProcessId,
+    IsWindow, SMTO_NORMAL, SW_HIDE, SendMessageTimeoutW, ShowWindowAsync,
 };
 use windows::core::{BOOL, w};
 
@@ -87,7 +89,52 @@ pub fn find_host() -> Result<Host, AttachError> {
         SendMessageTimeoutW(progman, SPAWN_WORKERW, WPARAM(0xD), LPARAM(0x1), SMTO_NORMAL, 1000, None);
         SendMessageTimeoutW(progman, SPAWN_WORKERW, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None);
     }
+    let snapshot = snapshot(progman);
+    diag!("desktop snapshot: {snapshot:?}");
+    let host = choose_host(&snapshot).ok_or(AttachError::NoDesktop)?;
+    diag!("desktop host: {host:?}");
+    Ok(host)
+}
 
+/// Whether `host` still exists and the desktop tree still leads to it: every handle is a
+/// window and DefView's parent (so the chosen layout) is unchanged. Sends nothing to Explorer.
+pub fn host_is_valid(host: &Host) -> bool {
+    let alive = match *host {
+        Host::Raised { progman, defview } => is_window(progman) && is_window(defview),
+        Host::Classic { workerw } => is_window(workerw),
+    };
+    alive
+        && unsafe { FindWindowW(w!("Progman"), None) }
+            .is_ok_and(|progman| choose_host(&snapshot(progman)) == Some(*host))
+}
+
+/// Hides every wallpaper window of this process and repaints the desktop. Uses no shared state,
+/// so a panic hook or the unhandled-exception filter can call it from any thread.
+pub fn emergency_restore() {
+    let pid = unsafe { GetCurrentProcessId() };
+    let _ = unsafe { EnumWindows(Some(restore_in_shell_window), LPARAM(pid as isize)) };
+    repaint_desktop();
+}
+
+unsafe extern "system" fn restore_in_shell_window(window: HWND, lparam: LPARAM) -> BOOL {
+    if class_is(window, "Progman") || class_is(window, "WorkerW") {
+        // EnumChildWindows recurses into grandchildren too.
+        let _ = unsafe { EnumChildWindows(Some(window), Some(hide_own_wallpaper), lparam) };
+    }
+    TRUE
+}
+
+unsafe extern "system" fn hide_own_wallpaper(window: HWND, lparam: LPARAM) -> BOOL {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid as isize == lparam.0 && class_is(window, "NapwallWallpaper") {
+        let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
+    }
+    TRUE
+}
+
+/// The desktop window tree as it is now, without asking Explorer to change it.
+fn snapshot(progman: HWND) -> ShellSnapshot {
     let (defview, defview_parent) =
         match unsafe { FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) } {
             Ok(dv) => (Some(dv), Some(progman)),
@@ -99,16 +146,16 @@ pub fn find_host() -> Result<Host, AttachError> {
     let workerw_after_host = defview_parent
         .and_then(|host| unsafe { FindWindowExW(None, Some(host), w!("WorkerW"), None) }.ok());
 
-    let snapshot = ShellSnapshot {
+    ShellSnapshot {
         progman: raw(progman),
         defview: defview.map(raw),
         defview_parent: defview_parent.map(raw),
         workerw_after_host: workerw_after_host.map(raw),
-    };
-    diag!("desktop snapshot: {snapshot:?}");
-    let host = choose_host(&snapshot).ok_or(AttachError::NoDesktop)?;
-    diag!("desktop host: {host:?}");
-    Ok(host)
+    }
+}
+
+fn is_window(raw: isize) -> bool {
+    unsafe { IsWindow(Some(hwnd(raw))) }.as_bool()
 }
 
 /// The screen position of the host's client-area origin.
@@ -161,10 +208,11 @@ unsafe extern "system" fn collect_workerw(window: HWND, lparam: LPARAM) -> BOOL 
     TRUE
 }
 
+/// Compares without allocating, so `emergency_restore` can use it during a crash.
 pub(crate) fn class_is(window: HWND, class: &str) -> bool {
     let mut buf = [0u16; 64];
     let n = unsafe { GetClassNameW(window, &mut buf) };
-    n > 0 && String::from_utf16_lossy(&buf[..n as usize]) == class
+    n > 0 && buf[..n as usize].iter().copied().eq(class.encode_utf16())
 }
 
 fn raw(h: HWND) -> isize {

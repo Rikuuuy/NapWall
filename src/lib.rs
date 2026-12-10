@@ -6,6 +6,7 @@ pub mod platform;
 mod app;
 pub mod args;
 pub mod geom;
+pub mod layout;
 pub mod pacing;
 pub mod render;
 

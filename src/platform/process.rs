@@ -1,16 +1,69 @@
-//! Process-wide setup: DPI awareness and the console Ctrl+C / close handler.
+//! Process-wide setup: DPI awareness, single instance, the console Ctrl+C / close handler,
+//! and the crash handlers that restore the desktop.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, LPARAM, TRUE, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, TRUE, WPARAM};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject};
+use windows::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-use windows::core::BOOL;
+use windows::core::{BOOL, w};
 
 use crate::diag;
+use crate::platform::desktop::emergency_restore;
 use crate::platform::window::WindowHandle;
+
+/// Holds the single-instance mutex for as long as it lives.
+pub struct InstanceGuard(HANDLE);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// `None` when another Napwall already runs in this session.
+pub fn single_instance() -> Option<InstanceGuard> {
+    match unsafe { CreateMutexW(None, true, w!("Local\\Napwall.SingleInstance")) } {
+        Ok(handle) => {
+            let guard = InstanceGuard(handle);
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { None } else { Some(guard) }
+        }
+        Err(e) => {
+            // Without the mutex there is no way to tell; run rather than refuse.
+            diag!("CreateMutexW failed: {e}");
+            Some(InstanceGuard(HANDLE::default()))
+        }
+    }
+}
+
+/// Runs `restore` before the previous panic hook, so the desktop is restored even when the
+/// panic then aborts the process.
+pub fn install_panic_hook(restore: fn()) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        previous(info);
+    }));
+}
+
+/// A panic or an unhandled SEH exception hides the wallpaper windows and repaints the desktop
+/// before the process ends.
+pub fn install_crash_handlers() {
+    install_panic_hook(emergency_restore);
+    unsafe { SetUnhandledExceptionFilter(Some(exception_filter)) };
+}
+
+unsafe extern "system" fn exception_filter(_info: *const EXCEPTION_POINTERS) -> i32 {
+    emergency_restore();
+    EXCEPTION_CONTINUE_SEARCH
+}
 
 /// How long the console handler waits for the UI thread to restore the desktop.
 const CLEANUP_WAIT_MS: u32 = 4000;
@@ -59,4 +112,20 @@ unsafe extern "system" fn console_handler(_ctrl_type: u32) -> BOOL {
         unsafe { WaitForSingleObject(HANDLE(event as *mut core::ffi::c_void), CLEANUP_WAIT_MS) };
     }
     TRUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    static RESTORED: AtomicBool = AtomicBool::new(false);
+    fn mark_restored() { RESTORED.store(true, Ordering::SeqCst); }
+    #[test]
+    fn panic_hook_runs_restore_first() {
+        install_panic_hook(mark_restored);
+        let _ = std::panic::catch_unwind(|| panic!("boom"));
+        let _ = std::panic::take_hook();
+        assert!(RESTORED.load(Ordering::SeqCst));
+    }
 }

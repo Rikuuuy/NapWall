@@ -1,8 +1,8 @@
 //! The hidden controller window with the message loop, and the wallpaper windows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -11,12 +11,14 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOP, IsWindow, LWA_ALPHA, MA_NOACTIVATE, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-    SET_WINDOW_POS_FLAGS, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetMessageW, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOP, IsWindow, KillTimer, LWA_ALPHA, MA_NOACTIVATE,
+    MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER,
+    SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SET_WINDOW_POS_FLAGS,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -69,13 +71,43 @@ pub enum UiEvent {
     Resumed,
 }
 
+/// Explorer's `TaskbarCreated` broadcast message id (0 until `Ui::create`).
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Timer on the controller that collapses a burst of display/setting changes into one event.
+const LAYOUT_DEBOUNCE_TIMER: usize = 1;
+const LAYOUT_DEBOUNCE_MS: u32 = 300;
+
+/// The handler passed to `Ui::run`, with its lifetime erased.
+type HandlerPtr = *mut (dyn FnMut(UiEvent) + 'static);
+
 thread_local! {
-    /// Events produced by the controller wndproc, consumed only by `Ui::run`.
+    /// Events produced by the controller wndproc, consumed only by `dispatch_events`.
     static EVENTS: RefCell<VecDeque<UiEvent>> = const { RefCell::new(VecDeque::new()) };
+    /// Set only while `Ui::run` is running.
+    static HANDLER: Cell<Option<HandlerPtr>> = const { Cell::new(None) };
+    /// True while the handler runs; the re-entrancy guard.
+    static IN_HANDLER: Cell<bool> = const { Cell::new(false) };
 }
 
 fn push_event(e: UiEvent) {
     EVENTS.with(|q| q.borrow_mut().push_back(e));
+}
+
+/// Hands every queued event to the `Ui::run` handler, unless the handler is already running
+/// (a nested modal loop inside it); then the events wait until it returns.
+fn dispatch_events() {
+    if IN_HANDLER.with(Cell::get) {
+        return;
+    }
+    let Some(handler) = HANDLER.with(Cell::get) else { return };
+    IN_HANDLER.with(|g| g.set(true));
+    while let Some(e) = pop_event() {
+        // SAFETY: `Ui::run` clears HANDLER before the handler it points to goes away, and the
+        // guard above makes this the only live reference to it.
+        unsafe { (*handler)(e) };
+    }
+    IN_HANDLER.with(|g| g.set(false));
 }
 
 fn pop_event() -> Option<UiEvent> {
@@ -93,6 +125,7 @@ impl Ui {
     /// never reach message-only windows.
     pub fn create() -> windows::core::Result<Ui> {
         let instance = instance()?;
+        TASKBAR_CREATED.store(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }, Ordering::SeqCst);
         register_class(instance, w!("NapwallController"), Some(controller_proc))?;
         let hwnd = unsafe {
             CreateWindowExW(
@@ -118,11 +151,17 @@ impl Ui {
         WindowHandle::from_hwnd(self.hwnd)
     }
 
-    /// Runs the message loop until `Ui::quit`. The wndproc only queues events; `handler` is
-    /// called from here alone, after each dispatched message. An event that arrives while
+    /// Runs the message loop until `Ui::quit`. The wndproc queues events; `handler` gets them
+    /// after each dispatched message, and right away for `TaskbarCreated` and `EndSession`,
+    /// which arrive as sent messages that `GetMessageW` handles without returning (and the
+    /// session may end as soon as `WM_ENDSESSION` returns). An event that arrives while
     /// `handler` runs a nested loop (modal dialog, popup menu) waits in the queue and is handled
     /// after `handler` returns, so `handler` is never re-entered.
     pub fn run(self, mut handler: impl FnMut(UiEvent)) -> windows::core::Result<()> {
+        let handler: &mut dyn FnMut(UiEvent) = &mut handler;
+        // SAFETY: only the lifetime is erased; HANDLER is cleared below, before `handler` goes away.
+        let ptr: HandlerPtr = unsafe { std::mem::transmute(handler as *mut dyn FnMut(UiEvent)) };
+        HANDLER.with(|h| h.set(Some(ptr)));
         let mut msg = MSG::default();
         let result = loop {
             let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -136,10 +175,9 @@ impl Ui {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            while let Some(e) = pop_event() {
-                handler(e);
-            }
+            dispatch_events();
         };
+        HANDLER.with(|h| h.set(None));
         CONTROLLER.store(0, Ordering::SeqCst);
         let _ = unsafe { DestroyWindow(self.hwnd) };
         result
@@ -161,8 +199,45 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             push_event(UiEvent::Render);
             LRESULT(0)
         }
+        WM_APP_WALLPAPER_DESTROYED => {
+            push_event(UiEvent::WallpaperDestroyed);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            arm_layout_debounce(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if wparam.0 == SPI_SETWORKAREA.0 as usize || wparam.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                arm_layout_debounce(hwnd);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_TIMER if wparam.0 == LAYOUT_DEBOUNCE_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), LAYOUT_DEBOUNCE_TIMER) };
+            push_event(UiEvent::LayoutChanged);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                push_event(UiEvent::EndSession);
+                dispatch_events();
+            }
+            LRESULT(0)
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            push_event(UiEvent::TaskbarCreated);
+            dispatch_events();
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// (Re)starts the one-shot debounce timer; it only exists after a display or setting change.
+fn arm_layout_debounce(hwnd: HWND) {
+    unsafe { SetTimer(Some(hwnd), LAYOUT_DEBOUNCE_TIMER, LAYOUT_DEBOUNCE_MS, None) };
 }
 
 /// Tells the controller `target` (from any thread) that render events are waiting.

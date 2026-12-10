@@ -89,7 +89,7 @@ What the agent checked without disturbing the desktop: posting `TaskbarCreated` 
 
 ## Gate result
 
-Milestone 0 gate, checked by hand by the owner on 2026-12-10, on the layout above (laptop panel at 200% on the left, external 1920�1080 primary), with `cargo run -- --test-pattern`.
+Milestone 0 gate, checked by hand by the owner on 2026-12-10, on the layout above (laptop panel at 200% on the left, external 1920×1080 primary), with `cargo run -- --test-pattern`.
 
 **First round (on 987426d): not passed.**
 
@@ -100,10 +100,10 @@ Milestone 0 gate, checked by hand by the owner on 2026-12-10, on the layout abov
 | 3 | Desktop right-click menu works | pass |
 | 4 | Nothing in Alt-Tab or the taskbar; clicking the desktop doesn't change the bar | pass |
 | 5 | Explorer restart: bar back on both monitors within seconds | pass |
-| 6 | Unplug and replug the external monitor | **fail**: after the replug the external showed no pattern and the panel showed a 1920�1080 box in its top-left corner |
+| 6 | Unplug and replug the external monitor | **fail**: after the replug the external showed no pattern and the panel showed a 1920×1080 box in its top-left corner |
 | 7 | Scaling and resolution changes | not tested (state already broken) |
 | 8 | Change the Windows wallpaper | **fail**: the pattern disappeared |
-| 9�11 | Ctrl+C / closing the terminal, hard kill then restart, second copy | not tested |
+| 9–11 | Ctrl+C / closing the terminal, hard kill then restart, second copy | not tested |
 
 **What was fixed (300fa70):**
 

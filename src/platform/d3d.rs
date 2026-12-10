@@ -9,9 +9,11 @@ use windows::Win32::Graphics::Direct3D::{
     ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING,
     D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1,
     ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader,
@@ -62,6 +64,66 @@ impl Gpu {
         Ok(Gpu { device, context })
     }
 
+    /// The device, for Media Foundation's DXGI device manager.
+    pub(super) fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// A BGRA8 render target that is not on screen, for tests that read frames back.
+    pub fn create_offscreen(&self, size: Size) -> windows::core::Result<BackBuffer> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width.max(1),
+            Height: size.height.max(1),
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        Ok(BackBuffer { texture: texture.ok_or_else(windows::core::Error::empty)? })
+    }
+
+    /// Copies `target` through a staging texture and returns its BGRA8 pixels, `width * 4`
+    /// bytes per row, top row first.
+    pub fn read_back(&self, target: &BackBuffer) -> windows::core::Result<Vec<u8>> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { target.texture.GetDesc(&mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.MiscFlags = 0;
+        let mut staging = None;
+        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+        let staging = staging.ok_or_else(windows::core::Error::empty)?;
+        let row = desc.Width as usize * 4;
+        let mut pixels = Vec::with_capacity(row * desc.Height as usize);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe {
+            self.context.CopyResource(&staging, &target.texture);
+            self.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            for y in 0..desc.Height as usize {
+                // SAFETY: the mapped texture has `Height` rows of `RowPitch >= Width * 4` bytes.
+                let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize), row);
+                pixels.extend_from_slice(src);
+            }
+            self.context.Unmap(&staging, 0);
+        }
+        Ok(pixels)
+    }
+
+    /// Clears `target` to `color` (RGB bytes).
+    pub fn clear(&self, target: &BackBuffer, color: [u8; 3]) -> windows::core::Result<()> {
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe { self.device.CreateRenderTargetView(&target.texture, None, Some(&mut rtv))? };
+        let rtv = rtv.ok_or_else(windows::core::Error::empty)?;
+        unsafe { self.context.ClearRenderTargetView(&rtv, &rgba(color)) };
+        Ok(())
+    }
+
     /// Clears `target` to `bg` and fills `bar` with `bar_color` (RGB bytes).
     pub fn draw_pattern(&self, target: &BackBuffer, bg: [u8; 3], bar: Rect, bar_color: [u8; 3]) {
         let mut rtv: Option<ID3D11RenderTargetView> = None;
@@ -98,9 +160,16 @@ pub struct Surface {
     size: Size,
 }
 
-/// The swap chain's current back buffer. Drop it before `Surface::resize`.
+/// The swap chain's current back buffer (or an offscreen target). Drop it before `Surface::resize`.
 pub struct BackBuffer {
     texture: ID3D11Texture2D,
+}
+
+impl BackBuffer {
+    /// The texture, for `TransferVideoFrame`.
+    pub(super) fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
 }
 
 impl Surface {

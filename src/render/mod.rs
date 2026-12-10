@@ -13,12 +13,13 @@ use std::time::{Duration, Instant};
 
 use crate::diag;
 use crate::fit::{FitMode, place};
-use crate::geom::Size;
+use crate::geom::{Rect, Size};
 use crate::media::gif::{Advance, GifPlayer};
 use crate::media::{MediaError, MediaKind, display_name, media_kind};
 use crate::pacing::{FpsCap, PlaybackClock, gif_wake_after, video_tick_interval};
 use crate::platform::com::ComGuard;
 use crate::platform::d3d::{Blitter, Gpu, PresentError, Surface, classify_present_error};
+use crate::platform::mf::{MfRuntime, VideoEvent, VideoPlayer};
 use crate::platform::wait::{Event, WaitTimer, Woke, wait};
 use crate::platform::window::{WindowHandle, post_render_notification};
 use pattern::{PATTERN_BAR, PATTERN_BG, bar_rect};
@@ -46,6 +47,8 @@ pub enum RenderCmd {
     Pause,
     SetFpsCap(FpsCap),
     Shutdown,
+    /// Internal: the Media Engine reported on the video opened as `load_id`.
+    Video { load_id: u64, event: VideoEvent },
 }
 
 /// What the render thread tells the UI thread.
@@ -59,6 +62,8 @@ pub enum RenderEvent {
     Loaded(PathBuf),
     /// The file could not be played; the previous source keeps playing.
     LoadFailed(PathBuf, MediaError),
+    /// The current video stopped with an error; its last frame stays on screen.
+    PlaybackFailed(PathBuf, MediaError),
 }
 
 type EventQueue = Arc<Mutex<VecDeque<RenderEvent>>>;
@@ -83,7 +88,8 @@ impl RenderHandle {
         let thread = std::thread::Builder::new().name("napwall-render".into()).spawn({
             let wake = Arc::clone(&wake);
             let events = Arc::clone(&events);
-            move || render_thread(rx, &wake, &timer, events, notify, ready_tx)
+            let commands = tx.clone();
+            move || render_thread(rx, commands, wake, &timer, events, notify, ready_tx)
         })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(RenderHandle { tx, wake, events, thread: Some(thread) }),
@@ -138,7 +144,8 @@ impl Drop for RenderHandle {
 
 fn render_thread(
     rx: Receiver<RenderCmd>,
-    wake: &Event,
+    commands: Sender<RenderCmd>,
+    wake: Arc<Event>,
     timer: &WaitTimer,
     events: EventQueue,
     notify: WindowHandle,
@@ -165,6 +172,9 @@ fn render_thread(
             return;
         }
     };
+    // Declared before the renderer, so every video player shuts down before Media Foundation.
+    // Without it GIFs still play and an MP4 fails to load.
+    let _mf = MfRuntime::start().map_err(|e| diag!("Media Foundation startup failed: {e}")).ok();
     let _ = ready.send(Ok(()));
 
     let mut r = Renderer {
@@ -172,6 +182,10 @@ fn render_thread(
         blitter,
         gpu,
         source: Source::None,
+        pending: None,
+        next_load_id: 0,
+        commands,
+        wake: Arc::clone(&wake),
         fit: FitMode::default(),
         clock: PlaybackClock::new(),
         playing: false,
@@ -183,7 +197,7 @@ fn render_thread(
         notify,
     };
     loop {
-        let woke = wait(wake, timer);
+        let woke = wait(&wake, timer);
         match woke {
             Woke::Command => loop {
                 match rx.try_recv() {
@@ -206,11 +220,23 @@ fn render_thread(
     }
 }
 
-/// The one thing being played. A GIF has one player for every monitor.
+/// The one thing being played. A GIF or a video has one player for every monitor.
 enum Source {
     None,
     TestPattern,
     Gif(Box<GifPlayer>),
+    Video(Box<Video>),
+}
+
+/// A video from `Load`, with the id its Media Engine events carry.
+struct Video {
+    player: VideoPlayer,
+    path: PathBuf,
+    load_id: u64,
+    /// Known once `Ready` arrived; zero while pending.
+    native: Size,
+    /// A playback error stopped it; the last frame stays and nothing ticks.
+    failed: bool,
 }
 
 struct SurfaceSlot {
@@ -228,6 +254,13 @@ struct Renderer {
     blitter: Blitter,
     gpu: Gpu,
     source: Source,
+    /// A video that is still loading; the current source plays until it is `Ready`.
+    pending: Option<Box<Video>>,
+    /// Ids for `Video` events; stale ones are ignored.
+    next_load_id: u64,
+    /// Lets Media Engine callbacks queue `RenderCmd::Video` and wake this thread.
+    commands: Sender<RenderCmd>,
+    wake: Arc<Event>,
     fit: FitMode,
     clock: PlaybackClock,
     playing: bool,
@@ -292,18 +325,89 @@ impl Renderer {
             RenderCmd::Play => {
                 self.playing = true;
                 self.clock.resume(now);
+                if let Source::Video(v) = &self.source {
+                    v.player.play();
+                }
             }
             RenderCmd::Pause => {
                 self.playing = false;
                 self.clock.pause(now);
+                if let Source::Video(v) = &self.source {
+                    v.player.pause();
+                }
             }
             RenderCmd::SetFpsCap(cap) => self.cap = cap,
             RenderCmd::Shutdown => {
                 self.surfaces.clear();
                 return false;
             }
+            RenderCmd::Video { load_id, event } => self.video_event(load_id, event),
         }
         true
+    }
+
+    /// Opens `path` with the Media Engine as the pending video; it replaces the current source
+    /// on `Ready`. A failure to even start loading is reported at once.
+    fn open_video(&mut self, path: PathBuf) {
+        self.next_load_id += 1;
+        let load_id = self.next_load_id;
+        let (commands, wake) = (self.commands.clone(), Arc::clone(&self.wake));
+        let on_event = Box::new(move |event| {
+            let _ = commands.send(RenderCmd::Video { load_id, event });
+            wake.set();
+        });
+        match VideoPlayer::open(&self.gpu, &path, on_event) {
+            Ok(player) => {
+                let video = Video { player, path, load_id, native: Size::default(), failed: false };
+                self.pending = Some(Box::new(video));
+            }
+            Err(e) => {
+                diag!("load {} failed: {e}", path.display());
+                self.push(RenderEvent::LoadFailed(path, e));
+            }
+        }
+    }
+
+    /// A Media Engine event for the pending video, the current one, or a stale one (ignored).
+    fn video_event(&mut self, load_id: u64, event: VideoEvent) {
+        if self.pending.as_ref().is_some_and(|p| p.load_id == load_id) {
+            let Some(mut video) = self.pending.take() else { return };
+            let native = match event {
+                VideoEvent::Ready => video.player.native_size(),
+                VideoEvent::Error(e) => {
+                    diag!("load {} failed: {e}", video.path.display());
+                    self.push(RenderEvent::LoadFailed(video.path, e));
+                    return;
+                }
+            };
+            let Some(native) = native else {
+                let name = display_name(&video.path);
+                self.push(RenderEvent::LoadFailed(video.path, MediaError::Corrupt { name }));
+                return;
+            };
+            diag!("loaded {}: {native:?}", video.path.display());
+            video.native = native;
+            if self.playing {
+                video.player.play();
+            } else {
+                video.player.pause();
+            }
+            let path = video.path.clone();
+            self.source = Source::Video(video);
+            self.deadline = None;
+            self.push(RenderEvent::Loaded(path));
+            let failures = self.draw(None);
+            self.handle_failures(failures, true);
+            return;
+        }
+        let Source::Video(video) = &mut self.source else { return };
+        // `Ready` comes again after each loop; only errors matter for the current video.
+        if let (true, VideoEvent::Error(e)) = (video.load_id == load_id, event) {
+            diag!("playback of {} failed: {e}", video.path.display());
+            video.failed = true;
+            let path = video.path.clone();
+            self.push(RenderEvent::PlaybackFailed(path, e));
+        }
     }
 
     /// Whether the timer should run: playing, a source that changes over time, and a monitor to draw on.
@@ -312,6 +416,7 @@ impl Renderer {
             Source::None => false,
             Source::TestPattern => true,
             Source::Gif(_) => self.gif_due.is_some(),
+            Source::Video(ref v) => !v.failed,
         };
         self.playing && changes && self.surfaces.iter().any(|(_, s)| s.drawing)
     }
@@ -325,6 +430,13 @@ impl Renderer {
                 self.handle_failures(failures, true);
             }
             Source::Gif(_) => self.gif_tick(),
+            // One decoded frame, copied to every drawing surface.
+            Source::Video(ref v) => {
+                if v.player.on_video_stream_tick() {
+                    let failures = self.draw(None);
+                    self.handle_failures(failures, true);
+                }
+            }
         }
     }
 
@@ -332,13 +444,15 @@ impl Renderer {
     fn load(&mut self, path: PathBuf) {
         let opened = match media_kind(&path) {
             Ok(MediaKind::Gif) => GifPlayer::open(&path).and_then(|mut p| p.advance(Duration::ZERO).map(|a| (p, a))),
-            // MP4 playback arrives in Task 11.
-            Ok(MediaKind::Mp4) => Err(MediaError::UnsupportedCodec { name: display_name(&path) }),
+            // Loads in the background; see `video_event`.
+            Ok(MediaKind::Mp4) => return self.open_video(path),
             Err(e) => Err(e),
         };
         match opened {
             Ok((player, first)) => {
                 diag!("loaded {}: {:?}", path.display(), player.size());
+                // The newest choice wins over a video still loading.
+                self.pending = None;
                 self.source = Source::Gif(Box::new(player));
                 self.clock.reset(Instant::now(), self.playing);
                 self.deadline = None;
@@ -447,7 +561,8 @@ impl Renderer {
     }
 
     /// Recreates the device, every surface on its same window and size, and the blitter;
-    /// re-uploads the current GIF frame and redraws once.
+    /// re-uploads the current GIF frame and redraws once. A video is bound to the old device,
+    /// so it is opened again on the same path and restarts from the beginning when `Ready`.
     fn recover_device(&mut self) {
         diag!("DeviceLost; recreating the device and {} surfaces", self.surfaces.len());
         let (gpu, blitter) = match Gpu::create().and_then(|g| Blitter::new(&g).map(|b| (g, b))) {
@@ -462,9 +577,20 @@ impl Renderer {
             .drain(..)
             .map(|(id, s)| (id, s.hwnd, s.surface.size(), s.refresh_hz, s.drawing, s.presented))
             .collect();
+        // A video still loading is the newest choice, so it is the one to reopen.
+        let reopen = self.pending.take().map(|p| p.path).or(match &self.source {
+            Source::Video(v) => Some(v.path.clone()),
+            _ => None,
+        });
+        if let Source::Video(_) = self.source {
+            self.source = Source::None;
+        }
         // The old swap chains are gone; dropping the old device flushes their destruction.
         self.blitter = blitter;
         self.gpu = gpu;
+        if let Some(path) = reopen {
+            self.open_video(path);
+        }
         if let Err(e) = self.upload_gif() {
             diag!("GIF upload after device loss failed: {e:?}");
         }
@@ -537,6 +663,21 @@ fn draw_frame(
             let Some(placement) = place(player.size(), surface.size(), fit) else { return Ok(false) };
             let target = surface.back_buffer().map_err(to_present)?;
             blitter.draw(gpu, &target, surface.size(), &placement).map_err(to_present)?;
+            drop(target);
+            surface.present()?;
+            Ok(true)
+        }
+        Source::Video(video) => {
+            let size = surface.size();
+            let Some(placement) = place(video.native, size, fit) else { return Ok(false) };
+            let target = surface.back_buffer().map_err(to_present)?;
+            // `TransferVideoFrame` only promises `dst`; clear around it so Fit and Center bars
+            // are black instead of stale buffer contents.
+            let whole = Rect::new(0, 0, size.width as i32, size.height as i32);
+            if placement.dst != whole {
+                gpu.clear(&target, [0, 0, 0]).map_err(to_present)?;
+            }
+            video.player.transfer_frame(&target, &placement).map_err(to_present)?;
             drop(target);
             surface.present()?;
             Ok(true)

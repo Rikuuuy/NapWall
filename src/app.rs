@@ -123,7 +123,7 @@ impl App {
                 }
                 RenderEvent::Loaded(path) => diag!("playing {}", path.display()),
                 // A message box replaces this in Task 15.
-                RenderEvent::LoadFailed(_, e) => diag!("{e}"),
+                RenderEvent::LoadFailed(_, e) | RenderEvent::PlaybackFailed(_, e) => diag!("{e}"),
             }
         }
     }

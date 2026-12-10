@@ -27,6 +27,13 @@ On the Raised layout each wallpaper window is a `WS_CHILD` of `Progman` with `WS
 
 Windows only allows layered child windows for programs whose manifest says they support Windows 8 or later. Without one, `CreateWindowExW` failed with "The handle is invalid" (`0x80070006`). The crate therefore embeds `napwall.manifest` (declaring Windows 8, 8.1 and 10/11 support) through `build.rs` with `/MANIFEST:EMBED /MANIFESTINPUT`. Anyone copying this technique needs the same manifest.
 
+`Progman` also has a `WorkerW` child of its own, holding the static wallpaper. On this build the z-order of Progman's children is `SHELLDLL_DefView > NapwallWallpaper (one per monitor) > WorkerW`. When the Windows wallpaper changes, Explorer puts its `WorkerW` back directly below DefView, which covers Napwall's windows completely. The owner hit this at the Milestone 0 gate (item 8): the pattern vanished after a wallpaper change in Settings. Napwall now handles it in two parts:
+
+- An out-of-context WinEvent hook on Explorer's process (`EVENT_OBJECT_CREATE..EVENT_OBJECT_REORDER`, filtered to windows directly under the host) arms the same 300 ms layout debounce that display changes use. Explorer's own events are the only ones that reach it, and they are rare, so this adds no polling.
+- The layout check moves every wallpaper window back directly below DefView when anything other than another wallpaper window sits between them. When the order is already right, the z-order is left alone, so the check does not trigger itself.
+
+Reproduced without changing the owner's wallpaper: moving Explorer's `WorkerW` directly below DefView hid the pattern on both monitors (probe ratio 0). After one layout check the order was `DefView > NapwallWallpaper > NapwallWallpaper > WorkerW` again and the pattern was back on both monitors (ratio 1).
+
 The planned fallback for the Raised layout (putting the window into a `WorkerW` inside `Progman`) was not needed and is not implemented.
 
 The wallpaper windows never show in Alt-Tab or on the taskbar: they are child windows, and the hidden controller window is a `WS_EX_TOOLWINDOW`. The probe counted 0 Alt-Tab candidates from Napwall on every run.
@@ -65,6 +72,8 @@ The external monitor reports 240 Hz. The render thread ticks at the fastest draw
 
 Display changes (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_SETTINGCHANGE` for the work area or the wallpaper) start a 300 ms one-shot debounce timer. When it fires, Napwall compares the monitors it has with the current ones: a monitor that is gone loses its window, a new one gets a window, a changed size or refresh rate resizes that monitor's swap chain, and every remaining window is moved, because `Progman`'s client origin shifts when a monitor left of or above the primary comes or goes. If the host itself is no longer valid, Napwall attaches from scratch. With no monitors at all, no window and no surface is left, and the render timer stays cancelled.
 
+**Hot-plug finding (Milestone 0 gate, item 6).** After the external monitor was unplugged and plugged back in, the external showed only the normal wallpaper. The laptop panel showed a 1920×1080 blue rectangle in its top-left corner and the normal wallpaper everywhere else. The window tree of that broken run explained it. Progman was already back at (−2880, 0)–(1920, 1800), but the external's window sat at (−2880, 0)–(−960, 1080) and the panel's window at (−5760, 0)–(−2880, 1800), fully off screen. When the 300 ms debounce fired, Explorer had not yet moved `Progman` back to the new virtual-screen origin. Its client origin still read (0, 0), the laptop-only origin, so both windows were placed for that origin. Child positions are relative to the parent, so when Explorer then moved `Progman` to (−2880, 0), both windows moved 2880 px left with it. Napwall now places its windows for the virtual screen's top-left (`SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`), which is where Explorer puts `Progman`'s client origin once it catches up. When the two differ at placement time, it logs `host origin (..) lags the virtual screen (..)`. In steady state they are equal, so placement does not change.
+
 What the agent checked without disturbing the desktop: posting `TaskbarCreated` to Napwall's own controller window gave a full re-attach with new surfaces on both monitors and the pattern back on both. Posting `WM_DISPLAYCHANGE` gave "layout changed: []" (no changes) with the pattern still on both. A second copy of Napwall exited on its own with code 0 after 55 ms, and the first copy kept drawing. Real hot-plug, lid close, Explorer restarts and scaling changes disturb the desktop session, so the owner checks them by hand at the Milestone 0 gate.
 
 ## Known gaps
@@ -75,3 +84,5 @@ What the agent checked without disturbing the desktop: posting `TaskbarCreated` 
 - After an Explorer restart, `TaskbarCreated` could arrive before DefView exists. Napwall then stays detached until the next `TaskbarCreated` or display change.
 - The test pattern runs at the fastest monitor's refresh rate (240 Hz here), without an FPS cap.
 - The probe cannot see desktop icons on this machine, so the icons being on top of the wallpaper was checked by hand.
+- Window placement assumes that Explorer keeps `Progman`'s client origin at the virtual screen's top-left, which held on every run here. If a future build breaks that, the `lags the virtual screen` log line shows it.
+- The agent could only reproduce the wallpaper-change cover by moving Explorer's `WorkerW` by hand. Whether the WinEvent hook fires on a real wallpaper change, and whether the virtual-screen placement fixes a real replug, is checked by the owner at the gate.

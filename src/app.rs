@@ -5,7 +5,7 @@ use crate::args::parse_args;
 use crate::diag;
 use crate::layout::{LayoutAction, MonitorChange, layout_action, monitor_changes};
 use crate::platform::com::ComGuard;
-use crate::platform::desktop::{Host, find_host, host_is_valid, repaint_desktop};
+use crate::platform::desktop::{Host, HostWatch, find_host, host_is_valid, repaint_desktop, watch_host};
 use crate::platform::monitor::{MonitorInfo, all_monitors};
 use crate::platform::process::{
     install_console_handler, install_crash_handlers, set_dpi_awareness, signal_cleanup_done, single_instance,
@@ -33,6 +33,8 @@ impl Wall {
 struct App {
     render: Option<RenderHandle>,
     host: Option<Host>,
+    /// Wakes a layout check when Explorer adds or reorders windows under the host.
+    watch: Option<HostWatch>,
     walls: Vec<Wall>,
     /// Ids come from this counter and are never reused.
     next_id: u32,
@@ -69,7 +71,7 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let mut app = App { render: Some(render), host: None, walls: Vec::new(), next_id: 0 };
+    let mut app = App { render: Some(render), host: None, watch: None, walls: Vec::new(), next_id: 0 };
     // Also repaints first, which clears a stale frame left by a hard-killed earlier run.
     app.reattach();
     app.send(RenderCmd::TestPattern);
@@ -162,6 +164,7 @@ impl App {
     fn reattach(&mut self) {
         self.remove_all_walls();
         repaint_desktop();
+        self.watch = None;
         self.host = match find_host() {
             Ok(h) => Some(h),
             Err(e) => {
@@ -169,6 +172,7 @@ impl App {
                 None
             }
         };
+        self.watch = self.host.as_ref().and_then(watch_host);
         if self.host.is_some() {
             for m in all_monitors() {
                 self.add_wall(m);
@@ -243,6 +247,7 @@ impl App {
     /// Swap chains are released before their windows go away, then the normal wallpaper is
     /// repainted. Runs synchronously for `EndSession`, before Windows ends the session.
     fn exit(&mut self) {
+        self.watch = None;
         if let Some(r) = self.render.take() {
             r.shutdown();
         }

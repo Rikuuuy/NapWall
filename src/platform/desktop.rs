@@ -1,19 +1,24 @@
 //! Finding the window behind the desktop icons that the wallpaper attaches to.
 
 use std::fmt;
+use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, POINT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowThreadProcessId,
-    IsWindow, SMTO_NORMAL, SW_HIDE, SendMessageTimeoutW, ShowWindowAsync,
+    CHILDID_SELF, EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, EnumChildWindows, EnumWindows, FindWindowExW,
+    FindWindowW, GA_PARENT, GetAncestor, GetClassNameW, GetSystemMetrics, GetWindowThreadProcessId, IsWindow,
+    OBJID_WINDOW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SW_HIDE, SendMessageTimeoutW,
+    ShowWindowAsync, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 use windows::core::{BOOL, w};
 
 use crate::diag;
+use crate::platform::window::request_layout_check;
 
 /// Explorer's undocumented "spawn the wallpaper WorkerW" message.
 const SPAWN_WORKERW: u32 = 0x052C;
@@ -108,6 +113,75 @@ pub fn host_is_valid(host: &Host) -> bool {
             .is_ok_and(|progman| choose_host(&snapshot(progman)) == Some(*host))
 }
 
+/// The host window `host_event` reports on (0 while nothing is watched).
+static WATCHED_PARENT: AtomicIsize = AtomicIsize::new(0);
+
+/// Asks for a layout check whenever Explorer creates, destroys, shows, hides or reorders a
+/// window directly under the host. Explorer does that after a wallpaper or display change, and
+/// its new wallpaper `WorkerW` lands on top of ours. Only Explorer's own events reach the hook
+/// (out of context, on this thread's message loop), and those are rare. Dropping it unhooks.
+pub struct HostWatch {
+    hook: HWINEVENTHOOK,
+}
+
+/// Starts watching the children of `host`'s parent window.
+pub fn watch_host(host: &Host) -> Option<HostWatch> {
+    let parent = host.parent();
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(parent, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    WATCHED_PARENT.store(raw(parent), Ordering::SeqCst);
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_CREATE,
+            EVENT_OBJECT_REORDER,
+            None,
+            Some(host_event),
+            pid,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_invalid() {
+        diag!("could not watch the desktop host's windows");
+        WATCHED_PARENT.store(0, Ordering::SeqCst);
+        return None;
+    }
+    Some(HostWatch { hook })
+}
+
+impl Drop for HostWatch {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWinEvent(self.hook) };
+        WATCHED_PARENT.store(0, Ordering::SeqCst);
+    }
+}
+
+unsafe extern "system" fn host_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    window: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    let parent = WATCHED_PARENT.load(Ordering::SeqCst);
+    if parent == 0 || id_child != CHILDID_SELF as i32 {
+        return;
+    }
+    let relevant = if event == EVENT_OBJECT_REORDER {
+        raw(window) == parent
+    } else {
+        id_object == OBJID_WINDOW.0 && raw(unsafe { GetAncestor(window, GA_PARENT) }) == parent
+    };
+    if relevant {
+        request_layout_check();
+    }
+}
+
 /// Hides every wallpaper window of this process and repaints the desktop. Uses no shared state,
 /// so a panic hook or the unhandled-exception filter can call it from any thread.
 pub fn emergency_restore() {
@@ -158,11 +232,18 @@ fn is_window(raw: isize) -> bool {
     unsafe { IsWindow(Some(hwnd(raw))) }.as_bool()
 }
 
-/// The screen position of the host's client-area origin.
+/// The screen position of the host's client-area origin once Explorer has fitted the host to
+/// the current monitors: the virtual screen's top-left. Right after a monitor is plugged in or
+/// unplugged, Explorer may still be moving `Progman`; child positions are relative to the
+/// client origin, so placing for the virtual screen lands right once it has moved.
 pub fn host_client_origin(host: &Host) -> (i32, i32) {
+    let virtual_origin = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN)) };
     let mut p = POINT { x: 0, y: 0 };
     let _ = unsafe { ClientToScreen(host.parent(), &mut p) };
-    (p.x, p.y)
+    if (p.x, p.y) != virtual_origin {
+        diag!("host origin ({}, {}) lags the virtual screen {virtual_origin:?}; placing for the virtual screen", p.x, p.y);
+    }
+    virtual_origin
 }
 
 /// Makes Explorer redraw the normal wallpaper on every monitor.

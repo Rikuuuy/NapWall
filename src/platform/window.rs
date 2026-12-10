@@ -10,8 +10,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOP, IsWindow, KillTimer, LWA_ALPHA, MA_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GWLP_USERDATA,
+    GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOP, IsWindow, KillTimer, LWA_ALPHA, MA_NOACTIVATE,
     MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SET_WINDOW_POS_FLAGS,
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::geom::{Rect, Size, to_host_client};
-use crate::platform::desktop::{AttachError, Host, host_client_origin};
+use crate::platform::desktop::{AttachError, Host, class_is, host_client_origin};
 
 pub const WM_APP_RENDER: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -240,6 +240,14 @@ fn arm_layout_debounce(hwnd: HWND) {
     unsafe { SetTimer(Some(hwnd), LAYOUT_DEBOUNCE_TIMER, LAYOUT_DEBOUNCE_MS, None) };
 }
 
+/// Arms the same debounce from the UI thread's WinEvent callback (Explorer changed the host).
+pub(crate) fn request_layout_check() {
+    let controller = CONTROLLER.load(Ordering::SeqCst);
+    if controller != 0 {
+        arm_layout_debounce(WindowHandle(controller).hwnd());
+    }
+}
+
 /// Tells the controller `target` (from any thread) that render events are waiting.
 pub fn post_render_notification(target: WindowHandle) {
     let _ = unsafe { PostMessageW(Some(target.hwnd()), WM_APP_RENDER, WPARAM(0), LPARAM(0)) };
@@ -317,12 +325,34 @@ impl WallpaperWindow {
         self.set_flags(SWP_HIDEWINDOW);
     }
 
-    /// Moves and resizes the window to cover `screen_rect` again (after a layout change).
+    /// Moves and resizes the window to cover `screen_rect` again (after a layout change). On the
+    /// Raised layout it also goes back directly below DefView if Explorer put a window (its new
+    /// wallpaper `WorkerW`) in between; when nothing is in between the z-order is left alone.
     pub fn set_rect(&self, host: &Host, screen_rect: Rect) {
         let r = to_host_client(screen_rect, host_client_origin(host));
-        let _ = unsafe {
-            SetWindowPos(self.hwnd, None, r.left, r.top, r.width(), r.height(), SWP_NOACTIVATE | SWP_NOZORDER)
+        let below = match *host {
+            Host::Raised { defview, .. } if !self.directly_below(defview) => {
+                Some(HWND(defview as *mut core::ffi::c_void))
+            }
+            _ => None,
         };
+        let flags = if below.is_some() { SWP_NOACTIVATE } else { SWP_NOACTIVATE | SWP_NOZORDER };
+        let _ = unsafe { SetWindowPos(self.hwnd, below, r.left, r.top, r.width(), r.height(), flags) };
+    }
+
+    /// Whether only other wallpaper windows sit between DefView and this window.
+    fn directly_below(&self, defview: isize) -> bool {
+        let mut next = unsafe { GetWindow(HWND(defview as *mut core::ffi::c_void), GW_HWNDNEXT) };
+        while let Ok(w) = next {
+            if w == self.hwnd {
+                return true;
+            }
+            if !class_is(w, "NapwallWallpaper") {
+                return false;
+            }
+            next = unsafe { GetWindow(w, GW_HWNDNEXT) };
+        }
+        false
     }
 
     pub fn client_size(&self) -> Size {

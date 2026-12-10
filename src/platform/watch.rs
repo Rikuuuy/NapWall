@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
-    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, OBJID_WINDOW,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, OBJID_WINDOW,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
@@ -220,6 +220,7 @@ fn window_info(window: HWND) -> WindowInfo {
         rect: Rect::new(r.left, r.top, r.right, r.bottom),
         visible,
         iconic: unsafe { IsIconic(window) }.as_bool(),
+        maximized: unsafe { IsZoomed(window) }.as_bool(),
         cloaked,
         tool_window: ex & WS_EX_TOOLWINDOW.0 != 0,
         no_activate: ex & WS_EX_NOACTIVATE.0 != 0,

@@ -8,6 +8,9 @@ pub struct WindowInfo {
     pub rect: Rect,
     pub visible: bool,
     pub iconic: bool,
+    /// Maximized (`IsZoomed`). With an auto-hidden taskbar its rect fills the
+    /// whole monitor, but it is an ordinary window, never fullscreen.
+    pub maximized: bool,
     pub cloaked: bool,
     pub tool_window: bool,
     pub no_activate: bool,
@@ -82,10 +85,11 @@ pub fn coverage(work_areas: &[Rect], windows: &[WindowInfo]) -> Coverage {
 }
 
 /// True when the foreground window fills the whole monitor. Tool windows
-/// count, because some games use them; shell windows never do.
+/// count, because some games use them; shell and maximized windows never do.
 pub fn is_fullscreen(fg: &WindowInfo, monitor: Rect) -> bool {
     fg.visible
         && !fg.iconic
+        && !fg.maximized
         && !fg.cloaked
         && !fg.shell
         && fg.rect.left <= monitor.left
@@ -174,6 +178,12 @@ mod tests {
     #[test]
     fn maximized_is_not_fullscreen() {
         assert!(!is_fullscreen(&win(WORK), MON));
+    }
+    #[test]
+    fn maximized_with_auto_hidden_taskbar_is_not_fullscreen() {
+        assert!(!is_fullscreen(&WindowInfo { maximized: true, ..win(MON) }, MON));
+        assert!(!is_fullscreen(&WindowInfo { maximized: true, ..win(Rect::new(-8, -8, 1928, 1088)) }, MON));
+        assert!(is_covered(MON, &[WindowInfo { maximized: true, ..win(MON) }]));
     }
     #[test]
     fn desktop_click_is_not_fullscreen() {

@@ -6,9 +6,9 @@ Last updated: 2026-12-10, after the v0.1.0 release.
 
 Napwall is a small Windows app in Rust that plays a local MP4 or GIF as the desktop wallpaper, behind the desktop icons, on every monitor. It is controlled from a tray icon and pauses itself when the wallpaper can't be seen. The goal is the lowest possible resource use. It is also the owner's open-source portfolio project.
 
-- Repo: https://github.com/Rikuuuy/napwall (public, branch `master`)
+- Repo: https://github.com/Rikuuuy/NapWall (public, branch `master`)
 - Local checkout: `C:\Users\Ridho\Documents\Kuliah\Project\Wallpaper Engine`
-- Release: v0.1.0 at commit `36e6012`, https://github.com/Rikuuuy/napwall/releases/tag/v0.1.0
+- Release: v0.1.0 at commit `36e6012`, https://github.com/Rikuuuy/NapWall/releases/tag/v0.1.0
 - License: MIT OR Apache-2.0
 
 ## Status

@@ -1,8 +1,107 @@
 # Napwall
 
-A lightweight animated MP4/GIF wallpaper for Windows that plays behind the desktop icons.
+## What it is
 
-Status: work in progress.
+Napwall is a small Windows app, written in Rust, that plays a local MP4 or GIF as your desktop wallpaper, behind the desktop icons, on every monitor. It has no main window: everything happens from its tray icon. It pauses itself when the wallpaper can't be seen (a fullscreen app, every monitor covered, a locked session, or running on battery), so it costs close to nothing while you work.
+
+## Features
+
+- Tray menu:
+  - **Choose wallpaper…** picks an `.mp4` or `.gif` file.
+  - **Pause** / **Resume**.
+  - **Fit mode**: **Fill** (default), **Fit**, **Stretch**, **Center**.
+  - **FPS cap**: **Source rate** (default), **15 FPS**, **24 FPS**, **30 FPS**, **60 FPS**.
+  - **Pause on fullscreen**, **Pause when desktop is covered**, **Pause on battery** (all on by default).
+  - **Exit**.
+- The same file plays on every monitor. The fit mode is applied to each monitor's own size and aspect ratio, so a 16:10 laptop panel and a 16:9 external monitor each get the right crop or letterbox.
+- Automatic pausing:
+  - A fullscreen app or game on any monitor pauses playback.
+  - A monitor fully covered by windows stops drawing on its own; the other monitors keep playing. Playback pauses entirely when every monitor is covered.
+  - Locking the session pauses playback until you log back in.
+  - Running on battery pauses playback until the charger is plugged in.
+  - The tray tooltip says which state it is in, for example "Napwall - paused (desktop covered)".
+- Settings and the last wallpaper are saved to `%APPDATA%\Napwall\config.toml` and come back on the next start. A missing or broken settings file falls back to the defaults.
+- Unsupported, corrupt or missing files show a readable message and the previous wallpaper keeps playing.
+
+## Build
+
+1. Install [rustup](https://rustup.rs) with the `stable-x86_64-pc-windows-msvc` toolchain (Rust 1.85 or newer).
+2. Install [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/#build-tools-for-visual-studio-2022) with the "Desktop development with C++" workload and a Windows SDK.
+3. Build:
+
+   ```powershell
+   cargo build --release
+   ```
+
+   The binary is `target\release\napwall.exe`.
+4. Optional test media (a generated, license-free GIF and 1080p H.264 MP4 in `target\samples\`):
+
+   ```powershell
+   cargo run --example gen_samples
+   ```
+
+5. Tests:
+
+   ```powershell
+   cargo test                # unit tests
+   cargo test -- --ignored   # tests that need a GPU and Media Foundation
+   ```
+
+## Usage
+
+Start `napwall.exe`. A tray icon appears; right-click it and choose **Choose wallpaper…**. Exit from the same menu, and the normal Windows wallpaper comes back.
+
+You can also pass a file on the command line:
+
+```powershell
+napwall.exe "C:\Videos\rain.mp4"
+```
+
+Only one copy runs at a time.
+
+## How it works
+
+Napwall runs two threads.
+
+- **The UI thread** owns a hidden controller window with the message loop, the tray icon, session, power and display notifications, and WinEvent hooks. It also owns one wallpaper window per monitor.
+- **The render thread** owns one Direct3D 11 device, one flip-model swap chain per monitor window, and the current source (MP4 or GIF). It sleeps until it gets a command or a high-resolution waitable timer fires. The timer is cancelled while paused, so a paused wallpaper causes no wakeups.
+
+**Desktop attach.** On current Windows 11 builds the icon view (`SHELLDLL_DefView`) is a child of Explorer's `Progman` window. Each wallpaper window is a layered child of `Progman`, placed in the z-order directly below the icon view, so the icons draw on top and clicks still reach the desktop. The windows never take focus and never appear in Alt-Tab or on the taskbar. Napwall re-attaches after Explorer restarts, monitor plug/unplug and scaling changes, and repaints the normal wallpaper on exit and after a crash. The details, and what was tested, are in [docs/desktop-integration.md](docs/desktop-integration.md).
+
+**Decode once, draw on every monitor.** Each monitor has its own child window and swap chain, all on the one D3D11 device. The file is decoded once and each new frame is drawn to every monitor with that monitor's fit placement.
+
+- **MP4** plays through Media Foundation's `IMFMediaEngine`, which shares the D3D11 device through `IMFDXGIDeviceManager`, so decoding runs on the GPU's video engine. When a new frame is ready, Napwall calls `TransferVideoFrame` once per monitor's back buffer, and the GPU scales the frame for each monitor.
+- **GIF** is decoded and composed in Rust with the `gif` crate, uploaded once per frame to one texture, and drawn to each monitor with a small textured-quad shader.
+
+**Event-driven pausing.** Nothing polls. Fullscreen and covered checks run when Windows reports a foreground, move, minimize or show/hide change (WinEvent hooks). Lock and power state come from session and power notifications.
+
+**Where `unsafe` lives.** The crate root has `#![deny(unsafe_code)]`. All Win32, COM, Direct3D and Media Foundation calls are in `src/platform/`, which exposes safe wrappers. Everything else (fit math, pacing, pause state, occlusion math, config, GIF composition) is safe Rust with unit tests.
+
+## Resource usage
+
+Measured with `scripts/measure.ps1` over 60 s, release build, both monitors drawing. Raw numbers and the analysis are in [docs/measurements.md](docs/measurements.md).
+
+Machine: Intel Core Ultra 5 125H (18 logical processors), Intel Arc Graphics (integrated), Windows 11 build 26300. Laptop panel 2880×1800 at 200% scaling and 120 Hz, plus an external 1920×1080 monitor at 240 Hz.
+
+Targets: CPU < 3% of total, private working set < 80 MB, MP4 decoded on the GPU's Video Decode engine.
+
+| Scenario | Monitors drawing | CPU % of total | Private WS avg / max (MB) | Video Decode avg / max (%) | Targets |
+|---|---|---|---|---|---|
+| 1080p H.264 MP4, 30 fps | 2 | 0.535 | 81.1 / 85.7 | 7.63 / 20 | CPU met, RAM **missed** (85.7 > 80), decode on GPU met |
+| GIF | 2 | 0.140 | 41.8 / 41.8 | 0 / 0 | met |
+
+The MP4 memory target is missed by about 6 MB. The extra memory over the GIF case comes with Media Foundation's pipeline (its threads, DLLs, decoder and their heaps), not with Napwall's own buffers or the frame rate; see [docs/measurements.md](docs/measurements.md).
+
+## Limitations
+
+- Tested only on Windows 11 (build 26300). Windows 10 is untested.
+- The same file plays on every monitor. A different file per monitor, or one video spanning several monitors, is not supported.
+- No audio.
+- Codecs are whatever Windows provides. H.264 is built in; HEVC and AV1 need the extensions from the Microsoft Store.
+- GIFs up to 2560×1440.
+- After a GPU reset (for example a driver update), an MP4 restarts from the beginning.
+- A hard kill (Task Manager → End task) can leave a stale frame on the desktop until Napwall starts again.
+- It relies on Explorer's desktop window layout, which is undocumented and can change in a Windows update.
 
 ## License
 

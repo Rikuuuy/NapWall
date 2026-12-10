@@ -20,10 +20,14 @@ Targets: CPU < 3% of total, private working set < 80 MB, and for MP4 decode on t
 |---|---|---|---|---|---|
 | `sample-1080p.mp4` (1080p H.264, 30 fps), FPS cap "source rate" | 2 | 0.555 | 81.3 / 85.0 | 5.83 / 7 | CPU met, RAM **missed** (85.0 > 80), decode on GPU met |
 | `sample.gif`, FPS cap "source rate" | 2 | 0.160 | 41.7 / 41.7 | 0 / 0 | met |
+| `sample-1080p.mp4`, final build (`mp4-playing-final`) | 2 | 0.535 | 81.1 / 85.7 | 7.63 / 20 | CPU met, RAM **missed** (85.7 > 80), decode on GPU met |
+| `sample.gif`, final build (`gif-playing-final`) | 2 | 0.140 | 41.8 / 41.8 | 0 / 0 | met |
+
+The first two rows are from the Milestone 2 build, before the tray, config and auto-pause existed. The `-final` rows are from the build with every MVP feature (Milestone 4). For the `-final` runs, "Pause on fullscreen" and "Pause when desktop is covered" were switched off, so that both monitors kept drawing while the owner's windows stayed open on the external monitor. A maximized window there counts as fullscreen, because the taskbar auto-hides and the window rect covers the whole monitor. Tray, config and the auto-pause watchers added no measurable cost: the final numbers are within run-to-run noise of the first ones.
 
 ## Missed target: MP4 private working set
 
-The MP4 run peaks at 85.0 MB against the 80 MB target. The target is unchanged.
+The MP4 run peaks at 85.0 MB (85.7 MB on the final build) against the 80 MB target. The target is unchanged.
 
 Cause, from point samples taken 12 s after launch of each source (same build, same two monitors):
 

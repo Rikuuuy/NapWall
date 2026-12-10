@@ -11,6 +11,7 @@ pub mod geom;
 pub mod layout;
 pub mod media;
 pub mod menu;
+pub mod occlusion;
 pub mod pacing;
 pub mod pause;
 pub mod render;

@@ -11,6 +11,7 @@ pub mod geom;
 pub mod layout;
 pub mod media;
 pub mod pacing;
+pub mod pause;
 pub mod render;
 
 /// Prints `napwall: <msg>` to stderr in debug builds; does nothing in release builds.

@@ -8,6 +8,7 @@ pub mod args;
 pub mod fit;
 pub mod geom;
 pub mod layout;
+pub mod media;
 pub mod pacing;
 pub mod render;
 

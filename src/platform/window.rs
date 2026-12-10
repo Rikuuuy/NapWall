@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HGDIOBJ, PAINTSTRUCT,
-};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
@@ -29,9 +27,6 @@ pub const WM_APP_RENDER: u32 = WM_APP + 1;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_REEVALUATE: u32 = WM_APP + 3;
 pub const WM_APP_WALLPAPER_DESTROYED: u32 = WM_APP + 4;
-
-/// Test-pattern background `#2040A0` as a GDI `COLORREF` (0x00BBGGRR).
-const FILL_COLOR: COLORREF = COLORREF(0x20 | (0x40 << 8) | (0xA0 << 16));
 
 /// `GWLP_USERDATA` marker set by `WallpaperWindow::destroy` before `DestroyWindow`.
 const DESTROYING: isize = 1;
@@ -162,8 +157,17 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             push_event(UiEvent::Close);
             LRESULT(0)
         }
+        WM_APP_RENDER => {
+            push_event(UiEvent::Render);
+            LRESULT(0)
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Tells the controller `target` (from any thread) that render events are waiting.
+pub fn post_render_notification(target: WindowHandle) {
+    let _ = unsafe { PostMessageW(Some(target.hwnd()), WM_APP_RENDER, WPARAM(0), LPARAM(0)) };
 }
 
 /// A non-activating child window behind the desktop icons, covering one monitor.
@@ -272,16 +276,8 @@ unsafe extern "system" fn wallpaper_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            unsafe {
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let brush = CreateSolidBrush(FILL_COLOR);
-                FillRect(hdc, &rc, brush);
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-                let _ = EndPaint(hwnd, &ps);
-            }
+            // The swap chain draws the window; there is nothing to paint.
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
             LRESULT(0)
         }
         WM_DESTROY => {

@@ -6,6 +6,8 @@ pub mod platform;
 mod app;
 pub mod args;
 pub mod geom;
+pub mod pacing;
+pub mod render;
 
 /// Prints `napwall: <msg>` to stderr in debug builds; does nothing in release builds.
 #[macro_export]

@@ -85,4 +85,43 @@ What the agent checked without disturbing the desktop: posting `TaskbarCreated` 
 - The test pattern runs at the fastest monitor's refresh rate (240 Hz here), without an FPS cap.
 - The probe cannot see desktop icons on this machine, so the icons being on top of the wallpaper was checked by hand.
 - Window placement assumes that Explorer keeps `Progman`'s client origin at the virtual screen's top-left, which held on every run here. If a future build breaks that, the `lags the virtual screen` log line shows it.
-- The agent could only reproduce the wallpaper-change cover by moving Explorer's `WorkerW` by hand. Whether the WinEvent hook fires on a real wallpaper change, and whether the virtual-screen placement fixes a real replug, is checked by the owner at the gate.
+- The agent could only reproduce the wallpaper-change cover by moving Explorer's `WorkerW` by hand. A real wallpaper change and a real replug were checked once by the owner at the gate (both passed), on this one machine.
+
+## Gate result
+
+Milestone 0 gate, checked by hand by the owner on 2026-12-10, on the layout above (laptop panel at 200% on the left, external 1920�1080 primary), with `cargo run -- --test-pattern`.
+
+**First round (on 987426d): not passed.**
+
+| # | Check | Result |
+| --- | --- | --- |
+| 1 | Pattern fills both monitors edge to edge behind the icons, bar moves on both | pass |
+| 2 | Icons can be clicked, double-clicked and dragged | pass |
+| 3 | Desktop right-click menu works | pass |
+| 4 | Nothing in Alt-Tab or the taskbar; clicking the desktop doesn't change the bar | pass |
+| 5 | Explorer restart: bar back on both monitors within seconds | pass |
+| 6 | Unplug and replug the external monitor | **fail**: after the replug the external showed no pattern and the panel showed a 1920�1080 box in its top-left corner |
+| 7 | Scaling and resolution changes | not tested (state already broken) |
+| 8 | Change the Windows wallpaper | **fail**: the pattern disappeared |
+| 9�11 | Ctrl+C / closing the terminal, hard kill then restart, second copy | not tested |
+
+**What was fixed (300fa70):**
+
+- Item 6: windows are now placed for the virtual screen's top-left instead of `Progman`'s client origin at that moment, which lagged behind after a replug (see "Monitors").
+- Item 8: a WinEvent hook on Explorer's process starts a layout check when Explorer adds or reorders windows under the host, and the layout check puts each wallpaper window back directly below DefView (see "Attach strategy used").
+
+**Second round (on 300fa70): passed.** The owner re-ran all eleven items and replied "gate passed".
+
+| # | Result |
+| --- | --- |
+| 1 | pass |
+| 2 | pass |
+| 3 | pass |
+| 4 | pass |
+| 5 | pass |
+| 6 | pass |
+| 7 | pass |
+| 8 | pass |
+| 9 | pass |
+| 10 | pass |
+| 11 | pass |

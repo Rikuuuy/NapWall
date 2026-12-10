@@ -5,16 +5,20 @@
 pub mod pattern;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::diag;
+use crate::fit::{FitMode, place};
 use crate::geom::Size;
-use crate::pacing::{FpsCap, PlaybackClock, video_tick_interval};
+use crate::media::gif::{Advance, GifPlayer};
+use crate::media::{MediaError, MediaKind, display_name, media_kind};
+use crate::pacing::{FpsCap, PlaybackClock, gif_wake_after, video_tick_interval};
 use crate::platform::com::ComGuard;
-use crate::platform::d3d::{Gpu, PresentError, Surface, classify_present_error};
+use crate::platform::d3d::{Blitter, Gpu, PresentError, Surface, classify_present_error};
 use crate::platform::wait::{Event, WaitTimer, Woke, wait};
 use crate::platform::window::{WindowHandle, post_render_notification};
 use pattern::{PATTERN_BAR, PATTERN_BG, bar_rect};
@@ -34,6 +38,10 @@ pub enum RenderCmd {
     DetachSurface { id: SurfaceId, ack: SyncSender<()> },
     DetachAll { ack: SyncSender<()> },
     TestPattern,
+    /// Opens the file once and plays it on every surface; on failure the current source stays.
+    Load(PathBuf),
+    /// Redraws every surface with the new fit mode, also while paused.
+    SetFit(FitMode),
     Play,
     Pause,
     SetFpsCap(FpsCap),
@@ -41,12 +49,16 @@ pub enum RenderCmd {
 }
 
 /// What the render thread tells the UI thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RenderEvent {
     /// The first frame was presented on that surface, so its window can be shown.
     FramePresented(SurfaceId),
     /// That surface's window is gone; the surface was dropped.
     SurfaceLost(SurfaceId),
+    /// The file is now the current source.
+    Loaded(PathBuf),
+    /// The file could not be played; the previous source keeps playing.
+    LoadFailed(PathBuf, MediaError),
 }
 
 type EventQueue = Arc<Mutex<VecDeque<RenderEvent>>>;
@@ -146,16 +158,27 @@ fn render_thread(
             return;
         }
     };
+    let blitter = match Blitter::new(&gpu) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = ready.send(Err(format!("blit shader setup failed: {e}")));
+            return;
+        }
+    };
     let _ = ready.send(Ok(()));
 
     let mut r = Renderer {
         surfaces: Vec::new(),
+        blitter,
         gpu,
         source: Source::None,
+        fit: FitMode::default(),
         clock: PlaybackClock::new(),
         playing: false,
         cap: FpsCap::default(),
         deadline: None,
+        gif_due: None,
+        last_present: Duration::ZERO,
         events,
         notify,
     };
@@ -175,8 +198,7 @@ fn render_thread(
             },
             Woke::Timer => {
                 if r.ticking() {
-                    let failures = r.draw(None);
-                    r.handle_failures(failures, true);
+                    r.tick();
                 }
             }
         }
@@ -184,11 +206,11 @@ fn render_thread(
     }
 }
 
-/// The one thing being played.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The one thing being played. A GIF has one player for every monitor.
 enum Source {
     None,
     TestPattern,
+    Gif(Box<GifPlayer>),
 }
 
 struct SurfaceSlot {
@@ -202,12 +224,20 @@ struct SurfaceSlot {
 struct Renderer {
     // Declared before `gpu`, so swap chains are released before the device.
     surfaces: Vec<(SurfaceId, SurfaceSlot)>,
+    /// Holds the current GIF frame, uploaded once and drawn on every surface.
+    blitter: Blitter,
     gpu: Gpu,
     source: Source,
+    fit: FitMode,
     clock: PlaybackClock,
     playing: bool,
     cap: FpsCap,
+    /// Test pattern: when the next tick is due.
     deadline: Option<Instant>,
+    /// GIF: playback time of the next wake; `None` for a static GIF.
+    gif_due: Option<Duration>,
+    /// GIF: playback time of the last present.
+    last_present: Duration,
     events: EventQueue,
     notify: WindowHandle,
 }
@@ -253,6 +283,12 @@ impl Renderer {
                 self.source = Source::TestPattern;
                 self.clock.reset(now, self.playing);
             }
+            RenderCmd::Load(path) => self.load(path),
+            RenderCmd::SetFit(mode) => {
+                self.fit = mode;
+                let failures = self.draw(None);
+                self.handle_failures(failures, true);
+            }
             RenderCmd::Play => {
                 self.playing = true;
                 self.clock.resume(now);
@@ -272,7 +308,91 @@ impl Renderer {
 
     /// Whether the timer should run: playing, a source that changes over time, and a monitor to draw on.
     fn ticking(&self) -> bool {
-        self.playing && self.source == Source::TestPattern && self.surfaces.iter().any(|(_, s)| s.drawing)
+        let changes = match self.source {
+            Source::None => false,
+            Source::TestPattern => true,
+            Source::Gif(_) => self.gif_due.is_some(),
+        };
+        self.playing && changes && self.surfaces.iter().any(|(_, s)| s.drawing)
+    }
+
+    /// One timer tick of the current source.
+    fn tick(&mut self) {
+        match self.source {
+            Source::None => {}
+            Source::TestPattern => {
+                let failures = self.draw(None);
+                self.handle_failures(failures, true);
+            }
+            Source::Gif(_) => self.gif_tick(),
+        }
+    }
+
+    /// Opens `path` once for every monitor. A failure keeps the current source.
+    fn load(&mut self, path: PathBuf) {
+        let opened = match media_kind(&path) {
+            Ok(MediaKind::Gif) => GifPlayer::open(&path).and_then(|mut p| p.advance(Duration::ZERO).map(|a| (p, a))),
+            // MP4 playback arrives in Task 11.
+            Ok(MediaKind::Mp4) => Err(MediaError::UnsupportedCodec { name: display_name(&path) }),
+            Err(e) => Err(e),
+        };
+        match opened {
+            Ok((player, first)) => {
+                diag!("loaded {}: {:?}", path.display(), player.size());
+                self.source = Source::Gif(Box::new(player));
+                self.clock.reset(Instant::now(), self.playing);
+                self.deadline = None;
+                self.show_gif_frame();
+                self.schedule_gif(first);
+                self.push(RenderEvent::Loaded(path));
+            }
+            Err(e) => {
+                diag!("load {} failed: {e}", path.display());
+                self.push(RenderEvent::LoadFailed(path, e));
+            }
+        }
+    }
+
+    /// Advances the GIF to the playback clock and shows the frame if it changed.
+    fn gif_tick(&mut self) {
+        let elapsed = self.clock.elapsed(Instant::now());
+        let Source::Gif(player) = &mut self.source else { return };
+        match player.advance(elapsed) {
+            Ok(adv) => {
+                if adv.changed {
+                    self.show_gif_frame();
+                }
+                self.schedule_gif(adv);
+            }
+            Err(e) => {
+                diag!("GIF playback stopped: {e}");
+                self.gif_due = None;
+            }
+        }
+    }
+
+    /// Next GIF wake on the playback clock; `None` (a static GIF) leaves the timer cancelled.
+    fn schedule_gif(&mut self, adv: Advance) {
+        self.gif_due = adv.next_due.map(|due| gif_wake_after(due, self.last_present, self.cap));
+    }
+
+    /// Uploads the GIF canvas once, then draws and presents it on every drawing surface.
+    fn show_gif_frame(&mut self) {
+        match self.upload_gif() {
+            Ok(()) => {
+                let failures = self.draw(None);
+                self.last_present = self.clock.elapsed(Instant::now());
+                self.handle_failures(failures, true);
+            }
+            // Recovery re-uploads and redraws.
+            Err(PresentError::DeviceLost) => self.recover_device(),
+            Err(e) => diag!("GIF upload failed: {e:?}"),
+        }
+    }
+
+    fn upload_gif(&mut self) -> Result<(), PresentError> {
+        let Source::Gif(player) = &self.source else { return Ok(()) };
+        self.blitter.upload(&self.gpu, player.size(), player.canvas()).map_err(|e| classify_present_error(e.code()))
     }
 
     /// Draws the current frame on `only`, or on every drawing surface, and presents.
@@ -289,7 +409,7 @@ impl Renderer {
             if !wanted {
                 continue;
             }
-            match draw_frame(&self.gpu, self.source, &slot.surface, elapsed) {
+            match draw_frame(&self.gpu, &self.blitter, &self.source, self.fit, &slot.surface, elapsed) {
                 Ok(true) if !slot.presented => {
                     slot.presented = true;
                     first.push(*id);
@@ -326,11 +446,12 @@ impl Renderer {
         }
     }
 
-    /// Recreates the device and every surface on its same window and size, then redraws once.
+    /// Recreates the device, every surface on its same window and size, and the blitter;
+    /// re-uploads the current GIF frame and redraws once.
     fn recover_device(&mut self) {
         diag!("DeviceLost; recreating the device and {} surfaces", self.surfaces.len());
-        let gpu = match Gpu::create() {
-            Ok(g) => g,
+        let (gpu, blitter) = match Gpu::create().and_then(|g| Blitter::new(&g).map(|b| (g, b))) {
+            Ok(pair) => pair,
             Err(e) => {
                 diag!("device recreation failed, retrying on the next frame: {e}");
                 return;
@@ -342,7 +463,11 @@ impl Renderer {
             .map(|(id, s)| (id, s.hwnd, s.surface.size(), s.refresh_hz, s.drawing, s.presented))
             .collect();
         // The old swap chains are gone; dropping the old device flushes their destruction.
+        self.blitter = blitter;
         self.gpu = gpu;
+        if let Err(e) = self.upload_gif() {
+            diag!("GIF upload after device loss failed: {e:?}");
+        }
         for (id, hwnd, size, refresh_hz, drawing, presented) in old {
             match Surface::new(&self.gpu, hwnd, size) {
                 Ok(surface) => self.surfaces.push((id, SurfaceSlot { surface, hwnd, refresh_hz, drawing, presented })),
@@ -361,6 +486,11 @@ impl Renderer {
         if !self.ticking() {
             timer.cancel();
             self.deadline = None;
+            return;
+        }
+        if let (Source::Gif(_), Some(due)) = (&self.source, self.gif_due) {
+            // GIFs pace from their own frame delays, on the playback clock.
+            timer.arm(due.saturating_sub(self.clock.elapsed(Instant::now())));
             return;
         }
         let fastest = self.surfaces.iter().filter(|(_, s)| s.drawing).map(|(_, s)| s.refresh_hz).max().unwrap_or(0);
@@ -384,12 +514,29 @@ impl Renderer {
 }
 
 /// Draws `source` at `elapsed` on `surface` and presents. `Ok(false)` means nothing to draw.
-fn draw_frame(gpu: &Gpu, source: Source, surface: &Surface, elapsed: Duration) -> Result<bool, PresentError> {
+/// A GIF draws the frame already uploaded to `blitter`, placed for this surface's own size.
+fn draw_frame(
+    gpu: &Gpu,
+    blitter: &Blitter,
+    source: &Source,
+    fit: FitMode,
+    surface: &Surface,
+    elapsed: Duration,
+) -> Result<bool, PresentError> {
+    let to_present = |e: windows::core::Error| classify_present_error(e.code());
     match source {
         Source::None => Ok(false),
         Source::TestPattern => {
-            let target = surface.back_buffer().map_err(|e| classify_present_error(e.code()))?;
+            let target = surface.back_buffer().map_err(to_present)?;
             gpu.draw_pattern(&target, PATTERN_BG, bar_rect(surface.size(), elapsed), PATTERN_BAR);
+            drop(target);
+            surface.present()?;
+            Ok(true)
+        }
+        Source::Gif(player) => {
+            let Some(placement) = place(player.size(), surface.size(), fit) else { return Ok(false) };
+            let target = surface.back_buffer().map_err(to_present)?;
+            blitter.draw(gpu, &target, surface.size(), &placement).map_err(to_present)?;
             drop(target);
             surface.present()?;
             Ok(true)

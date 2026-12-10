@@ -1,14 +1,24 @@
 //! The D3D11 device and one flip-model swap chain per wallpaper window.
 
-use windows::Win32::Foundation::{HMODULE, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1};
+use std::ffi::CStr;
+
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+    ID3DBlob,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11Multithread, ID3D11RenderTargetView,
-    ID3D11Texture2D,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11DeviceContext1,
+    ID3D11Multithread, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
@@ -16,8 +26,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
-use windows::core::{HRESULT, Interface};
+use windows::core::{HRESULT, Interface, PCSTR, s};
 
+use crate::fit::Placement;
 use crate::geom::{Rect, Size};
 use crate::platform::window::WindowHandle;
 
@@ -139,6 +150,170 @@ impl Surface {
         let hr = unsafe { self.swap_chain.Present(0, DXGI_PRESENT(0)) };
         if hr.is_ok() { Ok(()) } else { Err(classify_present_error(hr)) }
     }
+}
+
+const BLIT_HLSL: &str = include_str!("../render/blit.hlsl");
+
+/// Draws one RGBA frame, uploaded once, onto any number of back buffers, each with its own
+/// placement. One `Blitter` (one texture) serves every monitor.
+pub struct Blitter {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    src_rect: ID3D11Buffer,
+    /// Recreated only when the frame size changes.
+    texture: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, Size)>,
+}
+
+impl Blitter {
+    pub fn new(gpu: &Gpu) -> windows::core::Result<Blitter> {
+        let vs_code = compile(c"vs_main", c"vs_4_0")?;
+        let ps_code = compile(c"ps_main", c"ps_4_0")?;
+        let mut vs = None;
+        let mut ps = None;
+        let mut sampler = None;
+        let mut src_rect = None;
+        let sampler_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let buffer_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        unsafe {
+            gpu.device.CreateVertexShader(blob_bytes(&vs_code), None, Some(&mut vs))?;
+            gpu.device.CreatePixelShader(blob_bytes(&ps_code), None, Some(&mut ps))?;
+            gpu.device.CreateSamplerState(&sampler_desc, Some(&mut sampler))?;
+            gpu.device.CreateBuffer(&buffer_desc, None, Some(&mut src_rect))?;
+        }
+        let empty = windows::core::Error::empty;
+        Ok(Blitter {
+            vs: vs.ok_or_else(empty)?,
+            ps: ps.ok_or_else(empty)?,
+            sampler: sampler.ok_or_else(empty)?,
+            src_rect: src_rect.ok_or_else(empty)?,
+            texture: None,
+        })
+    }
+
+    /// Copies an RGBA8 frame (`size.width * 4` bytes per row, tightly packed) into the texture.
+    pub fn upload(&mut self, gpu: &Gpu, size: Size, rgba: &[u8]) -> windows::core::Result<()> {
+        let needed = size.width as usize * size.height as usize * 4;
+        if size.width == 0 || size.height == 0 || rgba.len() < needed {
+            return Err(windows::core::Error::from_hresult(E_INVALIDARG));
+        }
+        if self.texture.as_ref().is_none_or(|(_, _, s)| *s != size) {
+            self.texture = None;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.width,
+                Height: size.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            let mut view = None;
+            unsafe {
+                gpu.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+                let texture = texture.as_ref().ok_or_else(windows::core::Error::empty)?;
+                gpu.device.CreateShaderResourceView(texture, None, Some(&mut view))?;
+            }
+            let empty = windows::core::Error::empty;
+            self.texture = Some((texture.ok_or_else(empty)?, view.ok_or_else(empty)?, size));
+        }
+        let Some((texture, _, _)) = &self.texture else { return Err(windows::core::Error::empty()) };
+        unsafe { gpu.context.UpdateSubresource(texture, 0, None, rgba.as_ptr().cast(), size.width * 4, 0) };
+        Ok(())
+    }
+
+    /// Clears `target` to black and draws the uploaded frame into `placement.dst`, showing
+    /// `placement.src` of it. Transparent pixels come out black.
+    pub fn draw(&self, gpu: &Gpu, target: &BackBuffer, target_size: Size, placement: &Placement) -> windows::core::Result<()> {
+        let Some((_, view, _)) = &self.texture else { return Err(windows::core::Error::empty()) };
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        unsafe { gpu.device.CreateRenderTargetView(&target.texture, None, Some(&mut rtv))? };
+        let src = placement.src;
+        let src_rect = [src.left, src.top, src.right - src.left, src.bottom - src.top];
+        let dst = placement.dst;
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: dst.left as f32,
+            TopLeftY: dst.top as f32,
+            Width: dst.width() as f32,
+            Height: dst.height() as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let ctx = &gpu.context;
+        unsafe {
+            let rtv_ref = rtv.as_ref().ok_or_else(windows::core::Error::empty)?;
+            ctx.ClearRenderTargetView(rtv_ref, &[0.0, 0.0, 0.0, 1.0]);
+            let outside = dst.right <= 0
+                || dst.bottom <= 0
+                || dst.left >= target_size.width as i32
+                || dst.top >= target_size.height as i32;
+            if dst.is_empty() || outside {
+                return Ok(());
+            }
+            ctx.OMSetRenderTargets(Some(&[rtv.clone()]), None);
+            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.UpdateSubresource(&self.src_rect, 0, None, src_rect.as_ptr().cast(), 0, 0);
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.VSSetConstantBuffers(0, Some(&[Some(self.src_rect.clone())]));
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetShaderResources(0, Some(&[Some(view.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.Draw(3, 0);
+            // Let go of the back buffer, so the swap chain can be resized later.
+            ctx.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+}
+
+/// Compiles one entry point of `blit.hlsl` with `d3dcompiler_47.dll`, which ships with Windows.
+fn compile(entry: &CStr, target: &CStr) -> windows::core::Result<ID3DBlob> {
+    let mut code = None;
+    let mut errors = None;
+    let result = unsafe {
+        D3DCompile(
+            BLIT_HLSL.as_ptr().cast(),
+            BLIT_HLSL.len(),
+            s!("blit.hlsl"),
+            None,
+            None,
+            PCSTR(entry.as_ptr().cast()),
+            PCSTR(target.as_ptr().cast()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(e) = result {
+        if let Some(errors) = &errors {
+            crate::diag!("blit.hlsl: {}", String::from_utf8_lossy(blob_bytes(errors)));
+        }
+        return Err(e);
+    }
+    code.ok_or_else(windows::core::Error::empty)
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
 }
 
 /// Why a present (or a call on the swap chain) failed.

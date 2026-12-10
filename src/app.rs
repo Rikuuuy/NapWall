@@ -3,6 +3,7 @@
 
 use crate::args::parse_args;
 use crate::diag;
+use crate::fit::FitMode;
 use crate::layout::{LayoutAction, MonitorChange, layout_action, monitor_changes};
 use crate::platform::com::ComGuard;
 use crate::platform::desktop::{Host, HostWatch, find_host, host_is_valid, repaint_desktop, watch_host};
@@ -52,8 +53,8 @@ pub fn run() -> i32 {
         }
     };
     let args = parse_args(std::env::args_os());
-    if !args.test_pattern {
-        diag!("nothing to play; pass --test-pattern");
+    if !args.test_pattern && args.file.is_none() {
+        diag!("nothing to play; pass a file or --test-pattern");
         return 0;
     }
     let ui = match Ui::create() {
@@ -74,7 +75,13 @@ pub fn run() -> i32 {
     let mut app = App { render: Some(render), host: None, watch: None, walls: Vec::new(), next_id: 0 };
     // Also repaints first, which clears a stale frame left by a hard-killed earlier run.
     app.reattach();
-    app.send(RenderCmd::TestPattern);
+    match args.file {
+        Some(file) if !args.test_pattern => {
+            app.send(RenderCmd::SetFit(FitMode::Fill));
+            app.send(RenderCmd::Load(file));
+        }
+        _ => app.send(RenderCmd::TestPattern),
+    }
     app.send(RenderCmd::Play);
     let result = ui.run(|event| match event {
         UiEvent::Render => app.on_render(),
@@ -114,6 +121,9 @@ impl App {
                         self.remove_wall(i);
                     }
                 }
+                RenderEvent::Loaded(path) => diag!("playing {}", path.display()),
+                // A message box replaces this in Task 15.
+                RenderEvent::LoadFailed(_, e) => diag!("{e}"),
             }
         }
     }

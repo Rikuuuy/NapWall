@@ -38,6 +38,12 @@ pub fn min_frame_gap(cap: FpsCap) -> Duration {
     cap.fps().map_or(Duration::ZERO, |fps| Duration::from_nanos(1_000_000_000 / u64::from(fps)))
 }
 
+/// Playback time at which to show the next GIF frame: when it is due, but not sooner than
+/// the cap allows after the last present.
+pub fn gif_wake_after(next_due: Duration, last_present: Duration, cap: FpsCap) -> Duration {
+    next_due.max(last_present + min_frame_gap(cap))
+}
+
 /// Playback time that only advances while running.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlaybackClock {
@@ -109,6 +115,13 @@ mod tests {
     fn min_gap_is_zero_for_source_rate() {
         assert_eq!(min_frame_gap(FpsCap::Source), Duration::ZERO);
         assert_eq!(min_frame_gap(FpsCap::Fps15), Duration::from_nanos(66_666_666));
+    }
+
+    #[test]
+    fn gif_wake_respects_frame_delay_and_cap() {
+        assert_eq!(gif_wake_after(ms(20), ms(0), FpsCap::Source), ms(20));
+        assert_eq!(gif_wake_after(ms(20), ms(0), FpsCap::Fps15), Duration::from_nanos(66_666_666));
+        assert_eq!(gif_wake_after(ms(500), ms(0), FpsCap::Fps15), ms(500));
     }
 
     #[test]

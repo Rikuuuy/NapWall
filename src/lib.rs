@@ -10,9 +10,11 @@ pub mod fit;
 pub mod geom;
 pub mod layout;
 pub mod media;
+pub mod menu;
 pub mod pacing;
 pub mod pause;
 pub mod render;
+pub mod startup;
 
 /// Prints `napwall: <msg>` to stderr in debug builds; does nothing in release builds.
 #[macro_export]

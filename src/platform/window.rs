@@ -9,13 +9,14 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GW_HWNDNEXT, GWLP_USERDATA,
     GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW, HTTRANSPARENT, HWND_TOP, IsWindow, KillTimer, LWA_ALPHA, MA_NOACTIVATE,
     MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SPI_SETDESKWALLPAPER,
     SPI_SETWORKAREA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, SET_WINDOW_POS_FLAGS,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION,
     WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_QUERYENDSESSION, WM_SETTINGCHANGE, WM_TIMER,
     WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_POPUP,
@@ -162,6 +163,9 @@ impl Ui {
         // SAFETY: only the lifetime is erased; HANDLER is cleared below, before `handler` goes away.
         let ptr: HandlerPtr = unsafe { std::mem::transmute(handler as *mut dyn FnMut(UiEvent)) };
         HANDLER.with(|h| h.set(Some(ptr)));
+        // Events queued before the loop (during a startup message box) would otherwise wait
+        // for the next message.
+        dispatch_events();
         let mut msg = MSG::default();
         let result = loop {
             let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -201,6 +205,14 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_APP_WALLPAPER_DESTROYED => {
             push_event(UiEvent::WallpaperDestroyed);
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            // NOTIFYICON_VERSION_4: the event is in LOWORD(lParam).
+            let event = (lparam.0 as u32) & 0xFFFF;
+            if event == WM_CONTEXTMENU || event == NIN_SELECT || event == NIN_SELECT | NINF_KEY {
+                push_event(UiEvent::TrayMenuRequested);
+            }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {

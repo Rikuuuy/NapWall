@@ -1,18 +1,26 @@
-//! UI-thread controller: startup order, one wallpaper window per monitor, Explorer restarts
-//! and display changes, exit sequence.
+//! UI-thread controller: startup order, one wallpaper window per monitor, the tray menu and
+//! settings, Explorer restarts and display changes, exit sequence.
+
+use std::path::{Path, PathBuf};
 
 use crate::args::parse_args;
+use crate::config::{Config, config_path, load_from, save_to};
 use crate::diag;
-use crate::fit::FitMode;
 use crate::layout::{LayoutAction, MonitorChange, layout_action, monitor_changes};
+use crate::media::{MediaError, display_name, media_kind};
+use crate::menu::MenuCommand;
+use crate::pause::{PauseState, PauseToggles, status_text};
 use crate::platform::com::ComGuard;
-use crate::platform::desktop::{Host, HostWatch, find_host, host_is_valid, repaint_desktop, watch_host};
+use crate::platform::desktop::{AttachError, Host, HostWatch, find_host, host_is_valid, repaint_desktop, watch_host};
+use crate::platform::dialog::{pick_media_file, show_error};
 use crate::platform::monitor::{MonitorInfo, all_monitors};
 use crate::platform::process::{
     install_console_handler, install_crash_handlers, set_dpi_awareness, signal_cleanup_done, single_instance,
 };
-use crate::platform::window::{Ui, UiEvent, WallpaperWindow};
+use crate::platform::tray::{Tray, TrayMenuState};
+use crate::platform::window::{Ui, UiEvent, WallpaperWindow, WindowHandle};
 use crate::render::{RenderCmd, RenderEvent, RenderHandle, SurfaceId};
+use crate::startup::{StartupFile, resolve_startup_file};
 
 /// One monitor, the wallpaper window that covers it, and its render surface.
 struct Wall {
@@ -32,6 +40,17 @@ impl Wall {
 
 /// Everything the UI thread owns while the message loop runs.
 struct App {
+    /// The controller window: owner of dialogs and the tray menu.
+    ui: WindowHandle,
+    tray: Option<Tray>,
+    config: Config,
+    /// Where `config` is saved; `None` when `APPDATA` is not set.
+    config_path: Option<PathBuf>,
+    pause: PauseState,
+    /// Whether `Play` (rather than `Pause`) was the last command sent; the render thread starts paused.
+    playing: bool,
+    /// The file the render thread plays, once it reported `Loaded`.
+    current: Option<PathBuf>,
     render: Option<RenderHandle>,
     host: Option<Host>,
     /// Wakes a layout check when Explorer adds or reorders windows under the host.
@@ -52,11 +71,9 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let args = parse_args(std::env::args_os());
-    if !args.test_pattern && args.file.is_none() {
-        diag!("nothing to play; pass a file or --test-pattern");
-        return 0;
-    }
+    let mut args = parse_args(std::env::args_os());
+    // Absolute, so the saved `last_file` still works when started from another directory.
+    args.file = args.file.map(|f| std::path::absolute(&f).unwrap_or(f));
     let ui = match Ui::create() {
         Ok(ui) => ui,
         Err(e) => {
@@ -65,6 +82,10 @@ pub fn run() -> i32 {
         }
     };
     install_console_handler(ui.handle());
+    // Clears a stale frame left by a hard-killed earlier run.
+    repaint_desktop();
+    let config_path = config_path();
+    let config = config_path.as_deref().map(load_from).unwrap_or_default();
     let render = match RenderHandle::spawn(ui.handle()) {
         Ok(r) => r,
         Err(e) => {
@@ -72,22 +93,45 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-    let mut app = App { render: Some(render), host: None, watch: None, walls: Vec::new(), next_id: 0 };
-    // Also repaints first, which clears a stale frame left by a hard-killed earlier run.
-    app.reattach();
-    match args.file {
-        Some(file) if !args.test_pattern => {
-            app.send(RenderCmd::SetFit(FitMode::Fill));
-            app.send(RenderCmd::Load(file));
-        }
-        _ => app.send(RenderCmd::TestPattern),
+    let pause = PauseState::new(toggles(&config));
+    // Without Explorer there is no tray yet; `TaskbarCreated` adds it later.
+    let tray = Tray::add(ui.handle(), &status_text(&pause, None)).map_err(|e| diag!("tray icon failed: {e}")).ok();
+    let mut app = App {
+        ui: ui.handle(),
+        tray,
+        config,
+        config_path,
+        pause,
+        playing: false,
+        current: None,
+        render: Some(render),
+        host: None,
+        watch: None,
+        walls: Vec::new(),
+        next_id: 0,
+    };
+    if let Err(e) = app.reattach() {
+        show_error(app.ui, &e.to_string());
     }
-    app.send(RenderCmd::Play);
+    app.send(RenderCmd::SetFit(app.config.fit_mode));
+    app.send(RenderCmd::SetFpsCap(app.config.fps_cap));
+    if args.test_pattern {
+        app.send(RenderCmd::TestPattern);
+    } else {
+        match resolve_startup_file(args.file.as_deref(), &app.config, Path::exists) {
+            StartupFile::Play(p) => app.send(RenderCmd::Load(p)),
+            // `last_file` stays in the config: the drive may come back.
+            StartupFile::Missing(path) => show_error(app.ui, &MediaError::NotFound { path }.to_string()),
+            StartupFile::Idle => {}
+        }
+    }
+    app.apply_pause();
     let result = ui.run(|event| match event {
         UiEvent::Render => app.on_render(),
-        UiEvent::TaskbarCreated => app.reattach(),
+        UiEvent::TaskbarCreated => app.on_taskbar_created(),
         UiEvent::WallpaperDestroyed => app.on_wallpaper_destroyed(),
         UiEvent::LayoutChanged => app.on_layout_changed(),
+        UiEvent::TrayMenuRequested => app.on_tray_menu(),
         UiEvent::Close | UiEvent::EndSession => app.exit(),
         _ => {}
     });
@@ -105,9 +149,96 @@ impl App {
         }
     }
 
+    /// Writes the config; a failure is only logged, so the user never gets a dialog for it.
+    fn save(&self) {
+        let Some(p) = &self.config_path else { return };
+        if let Err(e) = save_to(p, &self.config) {
+            diag!("saving config to {} failed: {e}", p.display());
+        }
+    }
+
+    /// Sends `Play` or `Pause` when the pause state flipped, and updates the tooltip.
+    fn apply_pause(&mut self) {
+        let play = self.pause.should_play();
+        if play != self.playing {
+            self.playing = play;
+            self.send(if play { RenderCmd::Play } else { RenderCmd::Pause });
+        }
+        if let Some(tray) = &self.tray {
+            let name = self.current.as_deref().map(display_name);
+            tray.set_tooltip(&status_text(&self.pause, name.as_deref()));
+        }
+    }
+
+    fn menu_state(&self) -> TrayMenuState {
+        TrayMenuState {
+            paused_manually: self.pause.is_manual(),
+            fit: self.config.fit_mode,
+            fps: self.config.fps_cap,
+            pause_on_fullscreen: self.config.pause_on_fullscreen,
+            pause_when_covered: self.config.pause_when_covered,
+            pause_on_battery: self.config.pause_on_battery,
+        }
+    }
+
+    fn on_tray_menu(&mut self) {
+        let Some(tray) = &self.tray else { return };
+        let Some(cmd) = tray.show_menu(&self.menu_state()) else { return };
+        match cmd {
+            MenuCommand::ChooseFile => {
+                if let Some(path) = pick_media_file(self.ui) {
+                    match media_kind(&path) {
+                        Err(e) => show_error(self.ui, &e.to_string()),
+                        Ok(_) => self.send(RenderCmd::Load(path)),
+                    }
+                }
+            }
+            MenuCommand::TogglePause => {
+                self.pause.set_manual(!self.pause.is_manual());
+                self.apply_pause();
+            }
+            MenuCommand::Fit(mode) => {
+                self.config.fit_mode = mode;
+                self.send(RenderCmd::SetFit(mode));
+                self.save();
+            }
+            MenuCommand::Fps(cap) => {
+                self.config.fps_cap = cap;
+                self.send(RenderCmd::SetFpsCap(cap));
+                self.save();
+            }
+            MenuCommand::TogglePauseOnFullscreen => self.flip_toggle(|c| &mut c.pause_on_fullscreen),
+            MenuCommand::TogglePauseWhenCovered => self.flip_toggle(|c| &mut c.pause_when_covered),
+            MenuCommand::TogglePauseOnBattery => self.flip_toggle(|c| &mut c.pause_on_battery),
+            MenuCommand::Exit => self.exit(),
+        }
+    }
+
+    fn flip_toggle(&mut self, field: impl FnOnce(&mut Config) -> &mut bool) {
+        let f = field(&mut self.config);
+        *f = !*f;
+        self.pause.set_toggles(toggles(&self.config));
+        self.apply_pause();
+        self.save();
+    }
+
+    /// Explorer (re)started: the tray icon and the wallpaper windows are gone.
+    fn on_taskbar_created(&mut self) {
+        match &self.tray {
+            Some(tray) => tray.readd(),
+            None => {
+                let name = self.current.as_deref().map(display_name);
+                self.tray = Tray::add(self.ui, &status_text(&self.pause, name.as_deref()))
+                    .map_err(|e| diag!("tray icon failed: {e}"))
+                    .ok();
+            }
+        }
+        let _ = self.reattach();
+    }
+
     fn on_render(&mut self) {
-        let Some(r) = &self.render else { return };
-        for e in r.drain_events() {
+        let Some(events) = self.render.as_ref().map(RenderHandle::drain_events) else { return };
+        for e in events {
             match e {
                 // A window appears only once it has a real frame, so there is no black flash.
                 RenderEvent::FramePresented(id) => {
@@ -121,9 +252,17 @@ impl App {
                         self.remove_wall(i);
                     }
                 }
-                RenderEvent::Loaded(path) => diag!("playing {}", path.display()),
-                // A message box replaces this in Task 15.
-                RenderEvent::LoadFailed(_, e) | RenderEvent::PlaybackFailed(_, e) => diag!("{e}"),
+                RenderEvent::Loaded(path) => {
+                    diag!("playing {}", path.display());
+                    self.config.last_file = Some(path.clone());
+                    self.current = Some(path);
+                    self.save();
+                    self.apply_pause();
+                }
+                // The render thread reports each failure once, not once per monitor.
+                RenderEvent::LoadFailed(_, e) | RenderEvent::PlaybackFailed(_, e) => {
+                    show_error(self.ui, &e.to_string());
+                }
             }
         }
     }
@@ -170,24 +309,23 @@ impl App {
     }
 
     /// Starts over: new host, one new wall per current monitor. Without a desktop it stays
-    /// detached until the next `TaskbarCreated` or layout change.
-    fn reattach(&mut self) {
+    /// detached until the next `TaskbarCreated` or layout change, and returns why.
+    fn reattach(&mut self) -> Result<(), AttachError> {
         self.remove_all_walls();
         repaint_desktop();
         self.watch = None;
-        self.host = match find_host() {
-            Ok(h) => Some(h),
-            Err(e) => {
-                diag!("{e}");
-                None
-            }
-        };
+        let found = find_host();
+        if let Err(e) = &found {
+            diag!("{e}");
+        }
+        self.host = found.as_ref().ok().copied();
         self.watch = self.host.as_ref().and_then(watch_host);
         if self.host.is_some() {
             for m in all_monitors() {
                 self.add_wall(m);
             }
         }
+        found.map(|_| ())
     }
 
     /// Explorer went away and took our windows with it; it posts one of these per window, so
@@ -206,7 +344,7 @@ impl App {
         match layout_action(host_valid, windows_alive) {
             LayoutAction::Reattach => {
                 diag!("layout changed: reattach");
-                self.reattach();
+                let _ = self.reattach();
             }
             LayoutAction::Reposition => self.reposition(),
         }
@@ -255,7 +393,8 @@ impl App {
     }
 
     /// Swap chains are released before their windows go away, then the normal wallpaper is
-    /// repainted. Runs synchronously for `EndSession`, before Windows ends the session.
+    /// repainted and the tray icon removed. Runs synchronously for `EndSession`, before
+    /// Windows ends the session.
     fn exit(&mut self) {
         self.watch = None;
         if let Some(r) = self.render.take() {
@@ -265,6 +404,12 @@ impl App {
             wall.destroy();
         }
         repaint_desktop();
+        self.tray = None;
         Ui::quit();
+        signal_cleanup_done();
     }
+}
+
+fn toggles(c: &Config) -> PauseToggles {
+    PauseToggles { fullscreen: c.pause_on_fullscreen, covered: c.pause_when_covered, battery: c.pause_on_battery }
 }

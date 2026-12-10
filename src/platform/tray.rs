@@ -1,0 +1,168 @@
+//! The notification-area icon and its popup menu.
+use std::cell::RefCell;
+
+use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CheckMenuRadioItem, CreatePopupMenu, DestroyMenu, GetCursorPos, HMENU, IDI_APPLICATION,
+    LoadIconW, MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW,
+    SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+};
+use windows::core::{HSTRING, PCWSTR};
+
+use crate::diag;
+use crate::fit::FitMode;
+use crate::menu::MenuCommand;
+use crate::pacing::FpsCap;
+use crate::platform::window::{WM_APP_TRAY, WindowHandle};
+
+/// What the menu shows as checked or worded differently.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrayMenuState {
+    pub paused_manually: bool,
+    pub fit: FitMode,
+    pub fps: FpsCap,
+    pub pause_on_fullscreen: bool,
+    pub pause_when_covered: bool,
+    pub pause_on_battery: bool,
+}
+
+/// The tray icon; removed when dropped.
+pub struct Tray {
+    controller: WindowHandle,
+    data: RefCell<NOTIFYICONDATAW>,
+}
+
+impl Tray {
+    /// Adds the icon. Its mouse and keyboard events reach `controller` as `WM_APP_TRAY`.
+    pub fn add(controller: WindowHandle, tooltip: &str) -> windows::core::Result<Tray> {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: controller.hwnd(),
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }?,
+            ..Default::default()
+        };
+        set_tip(&mut data, tooltip);
+        let tray = Tray { controller, data: RefCell::new(data) };
+        tray.register()?;
+        Ok(tray)
+    }
+
+    pub fn set_tooltip(&self, text: &str) {
+        let mut data = self.data.borrow_mut();
+        set_tip(&mut data, text);
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &*data) }.as_bool() {
+            diag!("tray tooltip update failed");
+        }
+    }
+
+    /// Adds the icon again after Explorer restarted (`TaskbarCreated`).
+    pub fn readd(&self) {
+        if let Err(e) = self.register() {
+            diag!("tray re-add failed: {e}");
+        }
+    }
+
+    fn register(&self) -> windows::core::Result<()> {
+        let mut data = self.data.borrow_mut();
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &*data) }.as_bool() {
+            return Err(windows::core::Error::from_thread());
+        }
+        data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &*data) }.as_bool() {
+            diag!("tray NIM_SETVERSION failed");
+        }
+        Ok(())
+    }
+
+    /// Shows the menu at the cursor and waits for a choice; `None` when dismissed.
+    pub fn show_menu(&self, state: &TrayMenuState) -> Option<MenuCommand> {
+        let menu = match build_menu(state) {
+            Ok(m) => m,
+            Err(e) => {
+                diag!("tray menu failed: {e}");
+                return None;
+            }
+        };
+        let hwnd = self.controller.hwnd();
+        let mut pt = POINT::default();
+        let id = unsafe {
+            let _ = GetCursorPos(&mut pt);
+            // Without this the menu does not close when the user clicks elsewhere.
+            let _ = SetForegroundWindow(hwnd);
+            let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, None, hwnd, None);
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            // Also destroys the submenus.
+            let _ = DestroyMenu(menu);
+            id
+        };
+        MenuCommand::from_id(id.0 as u32)
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &*self.data.borrow()) };
+    }
+}
+
+/// Copies `text` into `szTip`, cut to fit with its terminator.
+fn set_tip(data: &mut NOTIFYICONDATAW, text: &str) {
+    data.szTip = [0; 128];
+    for (dst, src) in data.szTip.iter_mut().zip(text.encode_utf16().take(127)) {
+        *dst = src;
+    }
+}
+
+fn build_menu(s: &TrayMenuState) -> windows::core::Result<HMENU> {
+    unsafe {
+        let fit = CreatePopupMenu()?;
+        for (mode, label) in [
+            (FitMode::Fill, "Fill"),
+            (FitMode::Fit, "Fit"),
+            (FitMode::Stretch, "Stretch"),
+            (FitMode::Center, "Center"),
+        ] {
+            item(fit, MenuCommand::Fit(mode), label, false)?;
+        }
+        let fit_ids = (MenuCommand::Fit(FitMode::Fill).id(), MenuCommand::Fit(FitMode::Center).id());
+        CheckMenuRadioItem(fit, fit_ids.0, fit_ids.1, MenuCommand::Fit(s.fit).id(), MF_BYCOMMAND.0)?;
+
+        let fps = CreatePopupMenu()?;
+        for (cap, label) in [
+            (FpsCap::Source, "Source rate"),
+            (FpsCap::Fps15, "15 FPS"),
+            (FpsCap::Fps24, "24 FPS"),
+            (FpsCap::Fps30, "30 FPS"),
+            (FpsCap::Fps60, "60 FPS"),
+        ] {
+            item(fps, MenuCommand::Fps(cap), label, false)?;
+        }
+        let fps_ids = (MenuCommand::Fps(FpsCap::Source).id(), MenuCommand::Fps(FpsCap::Fps60).id());
+        CheckMenuRadioItem(fps, fps_ids.0, fps_ids.1, MenuCommand::Fps(s.fps).id(), MF_BYCOMMAND.0)?;
+
+        let menu = CreatePopupMenu()?;
+        item(menu, MenuCommand::ChooseFile, "Choose wallpaper\u{2026}", false)?;
+        item(menu, MenuCommand::TogglePause, if s.paused_manually { "Resume" } else { "Pause" }, false)?;
+        AppendMenuW(menu, MF_POPUP, fit.0 as usize, &HSTRING::from("Fit mode"))?;
+        AppendMenuW(menu, MF_POPUP, fps.0 as usize, &HSTRING::from("FPS cap"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        item(menu, MenuCommand::TogglePauseOnFullscreen, "Pause on fullscreen", s.pause_on_fullscreen)?;
+        item(menu, MenuCommand::TogglePauseWhenCovered, "Pause when desktop is covered", s.pause_when_covered)?;
+        item(menu, MenuCommand::TogglePauseOnBattery, "Pause on battery", s.pause_on_battery)?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+        item(menu, MenuCommand::Exit, "Exit", false)?;
+        Ok(menu)
+    }
+}
+
+fn item(menu: HMENU, cmd: MenuCommand, label: &str, checked: bool) -> windows::core::Result<()> {
+    let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
+    unsafe { AppendMenuW(menu, flags, cmd.id() as usize, &HSTRING::from(label)) }
+}

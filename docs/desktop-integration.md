@@ -86,6 +86,9 @@ What the agent checked without disturbing the desktop: posting `TaskbarCreated` 
 - The probe cannot see desktop icons on this machine, so the icons being on top of the wallpaper was checked by hand.
 - Window placement assumes that Explorer keeps `Progman`'s client origin at the virtual screen's top-left, which held on every run here. If a future build breaks that, the `lags the virtual screen` log line shows it.
 - The agent could only reproduce the wallpaper-change cover by moving Explorer's `WorkerW` by hand. A real wallpaper change and a real replug were checked once by the owner at the gate (both passed), on this one machine.
+- Intermittent, not reproduced: once, during the Task 19 measurements (release build, after a tray Pause and Resume, then both monitors covered, then the laptop panel uncovered), the laptop wallpaper stayed frozen while the tooltip said "playing". GPU Video Decode was 0% and CPU about 0.03 s per 5 s. The visible windows left the panel uncovered, "Pause on fullscreen" was off and `SHQueryUserNotificationState` returned 5 (not fullscreen). Two debug-build runs (uncover by minimize and by restore) and the exact release sequence repeated later all played normally: the debug log shows `Play` and the first new frame 31 ms later. A Media Engine probe paused 65 s mid-clip and right before the loop point resumed at once. Cause unknown; choosing Pause and Resume from the tray, or restarting Napwall, is the workaround.
+- The heavy-video tray notification (a video above 2560×1600 or 61 FPS) did not appear for the owner at the final gate, neither on screen nor in Notification Center, although toasts are enabled. Playback is not affected. Cause not found; the owner accepted it as non-blocking.
+- On this Modern Standby laptop Windows sends no APM suspend/resume messages, only `PBT_POWERSETTINGCHANGE`. Sleep is covered by the session lock instead: closing the lid locks the session and pauses playback, and unlocking resumes it.
 
 ## Gate result
 
@@ -125,3 +128,34 @@ Milestone 0 gate, checked by hand by the owner on 2026-12-10, on the layout abov
 | 9 | pass |
 | 10 | pass |
 | 11 | pass |
+## Final gate (Task 19)
+
+Release build, owner's laptop docked (laptop panel 2880×1800 at 200% and 120 Hz, external 1920×1080 at 240 Hz), owner's own MP4 and GIF plus the generated 1080p sample. Checked by the owner on 2026-12-10.
+
+**First round:** items 4 and 11 (Explorer restart) passed. Item 3 failed: video stuttered at the 60 FPS cap and at the other caps. Item 12 failed: after wake the wallpaper took 3–5 s to move again. The owner's file was 3840×2194 H.264 at 120 FPS.
+
+**What was fixed or found:**
+- Item 3 (cc436a0): polling `OnVideoStreamTick` slower than the video's frame rate stalls the Media Engine for up to 1 s. Video is now polled at the fastest drawing monitor's refresh and the cap only picks which frames are drawn. Caps 60 and 30 then drew at even 16.7 and 33.3 ms gaps on the 4K120 file.
+- Item 12: this laptop uses Modern Standby (no APM resume message). The session lock pauses playback during sleep and the unlock resumes it. With the 1080p sample the first new frame came 342 ms after the unlock; the owner confirmed it resumed much faster than the 4K120 file. The 3–5 s is the 4K decoder restarting after wake. Resume timing is logged in debug builds (d2f2996).
+- Heavy videos (owner decision): a video above 2560×1600 pixels or 61 FPS gets a non-blocking tray warning when picked and still plays (item 3b below). Transcoding is post-MVP.
+
+**Second round: passed.** The owner re-ran the checklist on the fixed release build.
+
+| # | Item | Result |
+| --- | --- | --- |
+| 1 | MP4 on both monitors, in step, loops, silent | pass |
+| 2 | GIF at normal speed on both monitors, loops | pass |
+| 3 | Fit modes per monitor; FPS caps change smoothness | pass (after cc436a0) |
+| 3b | Heavy-video notification for the 4K120 file | **fail**, accepted by the owner as non-blocking; the video plays (see "Known gaps") |
+| 4 | Pause / Resume, tooltip | pass |
+| 5 | Covered pause per monitor, resume, toggle off | pass |
+| 6 | Fullscreen pauses both monitors | pass |
+| 7 | Win+L, log back in | pass |
+| 8 | Unplug charger with "Pause on battery" | pass |
+| 9 | Exit and restart restores file and settings | pass |
+| 10 | Fake and real `.txt` give readable messages | pass |
+| 11 | Icons, right-click, Alt-Tab, Explorer restart, replug, scaling | pass |
+| 12 | Lid close (sleep) and wake | pass (1080p sample; 4K120 takes 3–5 s, see above) |
+| 13 | Tray → Exit leaves the normal wallpaper | pass |
+
+During the paused measurements the laptop wallpaper froze once after uncovering; it could not be reproduced (see "Known gaps"). The owner keeps testing in daily use.

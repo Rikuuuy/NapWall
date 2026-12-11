@@ -27,7 +27,7 @@ Napwall is a small Windows app, written in Rust, that plays a local MP4 or GIF a
 
 Napwall is a single portable `.exe`. There is no installer, and nothing else to install: Direct3D and Media Foundation ship with Windows.
 
-1. Open the [latest release](https://github.com/Rikuuuy/NapWall/releases/latest) and download **`napwall.exe`**.
+1. Open the [latest release](https://github.com/Rikuuuy/NapWallpaper/releases/latest) and download **`napwall.exe`**.
 2. Put it in any folder you like, for example `%USERPROFILE%\Apps\Napwall\`.
 3. Double-click it. The exe is not code-signed, so on the first run Windows SmartScreen may say "Windows protected your PC". Choose **More info → Run anyway**. You can also build it yourself (see [Build](#build)).
 4. A tray icon appears. Right-click it and choose **Choose wallpaper…**.

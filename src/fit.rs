@@ -75,6 +75,25 @@ pub fn place(src: Size, target: Size, mode: FitMode) -> Option<Placement> {
         dst: Rect::new(x.dst.0, y.dst.0, x.dst.1, y.dst.1),
     })
 }
+/// The size to convert each video frame to once, so every target can be drawn from it: the
+/// whole `src` frame at the largest scale any target shows it, but never above `src` itself.
+/// Returns `None` without targets or with a zero size.
+pub fn shared_frame_size(src: Size, targets: &[Size], mode: FitMode) -> Option<Size> {
+    let mut scale: f64 = 0.0;
+    for &target in targets {
+        let p = place(src, target, mode)?;
+        let used_w = f64::from(p.src.right - p.src.left) * f64::from(src.width);
+        let used_h = f64::from(p.src.bottom - p.src.top) * f64::from(src.height);
+        scale = scale.max(f64::from(p.dst.width()) / used_w).max(f64::from(p.dst.height()) / used_h);
+    }
+    if scale <= 0.0 {
+        return None;
+    }
+    let scale = scale.min(1.0);
+    let side = |s: u32| ((f64::from(s) * scale).round() as u32).clamp(1, s);
+    Some(Size { width: side(src.width), height: side(src.height) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +152,27 @@ mod tests {
         assert_eq!(ext.dst, Rect::new(0, 0, 1920, 1080));
         assert!(close(panel.src, NormRect { left: 0.05, top: 0.0, right: 0.95, bottom: 1.0 }));
     }
+    #[test]
+    fn shared_frame_is_sized_for_the_most_demanding_monitor() {
+        // The owner's 4K file filled on the 2880x1800 panel and the 1080p external:
+        // the panel shows its full height at 1800/2194.
+        let uhd = Size { width: 3840, height: 2194 };
+        let s = shared_frame_size(uhd, &[PANEL, HD], FitMode::Fill).unwrap();
+        assert_eq!(s, Size { width: 3150, height: 1800 });
+    }
+
+    #[test]
+    fn shared_frame_never_upscales() {
+        assert_eq!(shared_frame_size(HD, &[PANEL, HD], FitMode::Fill), Some(HD));
+        assert_eq!(shared_frame_size(HD, &[PANEL], FitMode::Center), Some(HD));
+    }
+
+    #[test]
+    fn shared_frame_needs_a_target() {
+        assert_eq!(shared_frame_size(HD, &[], FitMode::Fill), None);
+        assert_eq!(shared_frame_size(HD, &[Size { width: 0, height: 5 }], FitMode::Fill), None);
+    }
+
     #[test]
     fn zero_sizes_give_no_placement() {
         assert!(place(Size { width: 0, height: 0 }, HD, FitMode::Fill).is_none());

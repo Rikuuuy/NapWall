@@ -12,13 +12,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::diag;
-use crate::fit::{FitMode, place};
+use crate::fit::{FitMode, NormRect, Placement, place, shared_frame_size};
 use crate::geom::{Rect, Size};
 use crate::media::gif::{Advance, GifPlayer};
-use crate::media::{MediaError, MediaKind, display_name, is_heavy_video, media_kind};
+use crate::media::{MediaError, MediaKind, display_name, is_heavy_video, media_kind, shares_frame};
 use crate::pacing::{FpsCap, PlaybackClock, gif_wake_after, next_video_due, video_frame_due, video_tick_interval};
 use crate::platform::com::ComGuard;
-use crate::platform::d3d::{Blitter, Gpu, PresentError, Surface, classify_present_error};
+use crate::platform::d3d::{Blitter, FrameTexture, Gpu, PresentError, Surface, classify_present_error};
 use crate::platform::mf::{MfRuntime, VideoEvent, VideoPlayer};
 use crate::platform::wait::{Event, WaitTimer, Woke, wait};
 use crate::platform::window::{WindowHandle, post_render_notification};
@@ -244,6 +244,9 @@ struct Video {
     native: Size,
     /// A playback error stopped it; the last frame stays and nothing ticks.
     failed: bool,
+    /// A heavy video's current frame, converted once and drawn on every surface; `None` when
+    /// each surface gets its own `TransferVideoFrame`.
+    frame: Option<FrameTexture>,
 }
 
 struct SurfaceSlot {
@@ -384,7 +387,7 @@ impl Renderer {
         });
         match VideoPlayer::open(&self.gpu, &path, on_event) {
             Ok(player) => {
-                let video = Video { player, path, load_id, native: Size::default(), failed: false };
+                let video = Video { player, path, load_id, native: Size::default(), failed: false, frame: None };
                 self.pending = Some(Box::new(video));
             }
             Err(e) => {
@@ -549,6 +552,14 @@ impl Renderer {
     /// Draws the current frame on `only`, or on every drawing surface, and presents.
     /// Returns the surfaces that failed.
     fn draw(&mut self, only: Option<SurfaceId>) -> Vec<(SurfaceId, PresentError)> {
+        if let Err(e) = self.convert_video_frame() {
+            diag!("video frame transfer failed: {e:?}");
+            let any = self.surfaces.first().map(|(id, _)| *id);
+            return match (e, any) {
+                (PresentError::DeviceLost, Some(id)) => vec![(id, e)],
+                _ => Vec::new(),
+            };
+        }
         let elapsed = self.clock.elapsed(Instant::now());
         let mut failures = Vec::new();
         let mut first = Vec::new();
@@ -574,6 +585,31 @@ impl Renderer {
             self.push(RenderEvent::FramePresented(id));
         }
         failures
+    }
+
+    /// For a heavy video on several surfaces (`shares_frame`): copies the current frame once into
+    /// the shared frame texture, sized for the most demanding surface, so the video processor
+    /// runs once instead of once per surface. Lighter videos are copied per surface in `draw_frame`.
+    fn convert_video_frame(&mut self) -> Result<(), PresentError> {
+        let Source::Video(video) = &mut self.source else { return Ok(()) };
+        let sizes: Vec<Size> = self.surfaces.iter().map(|(_, s)| s.surface.size()).collect();
+        if !shares_frame(video.native, sizes.len()) {
+            video.frame = None;
+            return Ok(());
+        }
+        let Some(size) = shared_frame_size(video.native, &sizes, self.fit) else { return Ok(()) };
+        let to_present = |e: windows::core::Error| classify_present_error(e.code());
+        if video.frame.as_ref().is_none_or(|f| f.size() != size) {
+            video.frame = None;
+            diag!("video frame texture {}x{}", size.width, size.height);
+            video.frame = Some(FrameTexture::new(&self.gpu, size).map_err(to_present)?);
+        }
+        let Some(frame) = &video.frame else { return Ok(()) };
+        let whole = Placement {
+            src: NormRect { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 },
+            dst: Rect::new(0, 0, size.width as i32, size.height as i32),
+        };
+        video.player.transfer_frame(frame.target(), &whole).map_err(to_present)
     }
 
     fn handle_failures(&mut self, failures: Vec<(SurfaceId, PresentError)>, may_recover: bool) {
@@ -718,7 +754,7 @@ fn draw_frame(
             surface.present()?;
             Ok(true)
         }
-        Source::Video(video) => {
+        Source::Video(video) if video.frame.is_none() => {
             let size = surface.size();
             let Some(placement) = place(video.native, size, fit) else { return Ok(false) };
             let target = surface.back_buffer().map_err(to_present)?;
@@ -729,6 +765,16 @@ fn draw_frame(
                 gpu.clear(&target, [0, 0, 0]).map_err(to_present)?;
             }
             video.player.transfer_frame(&target, &placement).map_err(to_present)?;
+            drop(target);
+            surface.present()?;
+            Ok(true)
+        }
+        // A heavy video on several monitors: the frame converted once in `convert_video_frame`.
+        Source::Video(video) => {
+            let Some(frame) = &video.frame else { return Ok(false) };
+            let Some(placement) = place(video.native, surface.size(), fit) else { return Ok(false) };
+            let target = surface.back_buffer().map_err(to_present)?;
+            blitter.draw_frame(gpu, frame, &target, surface.size(), &placement).map_err(to_present)?;
             drop(target);
             surface.present()?;
             Ok(true)

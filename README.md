@@ -102,6 +102,8 @@ Targets: CPU < 3% of total, private working set < 80 MB, MP4 decoded on the GPU'
 
 | Scenario | Monitors drawing | CPU % of total | Private WS avg / max (MB) | Video Decode avg / max (%) | Targets |
 |---|---|---|---|---|---|
+| **v0.1.3:** 1080p H.264 MP4, 30 fps | 2 | 0.673 | 60.4 / 64.6 | 6.85 / 9 | met |
+| **v0.1.3:** the 4K 120 FPS file below (3840×2194) | 2 | 1.806 | 243.9 / 248.2 | 65.0 / 73 | CPU met, RAM **missed** (not a design target), plays at 120 fps |
 | 1080p H.264 MP4, 30 fps | 2 | 0.535 | 81.1 / 85.7 | 7.63 / 20 | CPU met, RAM **missed** (85.7 > 80), decode on GPU met |
 | GIF | 2 | 0.140 | 41.8 / 41.8 | 0 / 0 | met |
 | 1080p MP4, final-gate build, FPS cap 60 | 2 | 0.338 | 83.0 / 85.3 | 5.47 / 7 | CPU met, RAM **missed** (85.3 > 80), decode on GPU met |
@@ -109,7 +111,7 @@ Targets: CPU < 3% of total, private working set < 80 MB, MP4 decoded on the GPU'
 | Paused from the tray | 0 | 0 | 81.1 / 81.3 | 0 / 0 | met (~0% CPU, no growth) |
 | Paused, every monitor covered | 0 | 0 | 54.9 / 80.9 | 0 / 0 | met (~0% CPU, no growth) |
 
-The MP4 memory target is missed by about 6 MB. The extra memory over the GIF case comes with Media Foundation's pipeline (its threads, DLLs, decoder and their heaps), not with NapWallpaper's own buffers or the frame rate; see [docs/measurements.md](docs/measurements.md).
+The rows without a version are from v0.1.0–v0.1.2, when the 1080p MP4 missed the memory target by about 6 MB. v0.1.3 runs the Media Engine in real-time mode, which queues fewer decoded frames, and meets it; see [docs/measurements.md](docs/measurements.md).
 
 ## Limitations
 
@@ -118,7 +120,7 @@ The MP4 memory target is missed by about 6 MB. The extra memory over the GIF cas
 - No audio.
 - Codecs are whatever Windows provides. H.264 is built in; HEVC and AV1 need the extensions from the Microsoft Store.
 - GIFs up to 2560×1440.
-- NapWallpaper is built for videos up to about 1440p and 60 FPS. Heavier videos (above 2560×1600 pixels or 61 FPS, for example 4K at 120 FPS) still play, but they can stutter, use far more memory and power, and take a few seconds to move again after sleep. NapWallpaper is meant to warn when you pick one, but at the final check the warning did not appear on the test machine. Convert such files to 1080p or 1440p at 30–60 FPS. NapWallpaper does not convert them for you.
+- NapWallpaper is built for videos up to about 1440p and 60 FPS. Heavier videos (above 2560×1600 pixels or 61 FPS, for example 4K at 120 FPS) still play, but they can stutter, use far more memory and power, and take a few seconds to move again after sleep. NapWallpaper is meant to warn when you pick one, but at the final check the warning did not appear on the test machine. Since v0.1.3 the owner's 4K 120 FPS test file plays at its full frame rate on two monitors, but it still keeps the GPU's video decoder 65–73% busy and uses about 250–320 MB of memory. No setting in NapWallpaper can lower that: the decode load of a 4K 120 FPS file only drops if the file itself is converted to a lower resolution or frame rate. Convert such files to 1080p or 1440p at 30–60 FPS. NapWallpaper does not convert them for you.
 - Once during testing, the laptop panel's wallpaper stayed frozen after a covering window was moved away, while the tooltip said "playing". It could not be reproduced. If it happens, choose **Pause** and then **Resume**, or restart NapWallpaper.
 - After a GPU reset (for example a driver update), an MP4 restarts from the beginning.
 - A hard kill (Task Manager → End task) can leave a stale frame on the desktop until NapWallpaper starts again.

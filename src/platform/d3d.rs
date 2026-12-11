@@ -221,6 +221,53 @@ impl Surface {
     }
 }
 
+/// A BGRA8 texture that is both a render target (for `TransferVideoFrame`) and a shader input
+/// (for `Blitter::draw_frame`): one video frame, converted once and drawn on every monitor.
+pub struct FrameTexture {
+    target: BackBuffer,
+    view: ID3D11ShaderResourceView,
+    size: Size,
+}
+
+impl FrameTexture {
+    pub fn new(gpu: &Gpu, size: Size) -> windows::core::Result<FrameTexture> {
+        let size = Size { width: size.width.max(1), height: size.height.max(1) };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width,
+            Height: size.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        let mut view = None;
+        unsafe {
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+            let texture = texture.as_ref().ok_or_else(windows::core::Error::empty)?;
+            gpu.device.CreateShaderResourceView(texture, None, Some(&mut view))?;
+        }
+        let empty = windows::core::Error::empty;
+        Ok(FrameTexture {
+            target: BackBuffer { texture: texture.ok_or_else(empty)? },
+            view: view.ok_or_else(empty)?,
+            size,
+        })
+    }
+
+    /// The texture as a render target.
+    pub fn target(&self) -> &BackBuffer {
+        &self.target
+    }
+
+    pub fn size(&self) -> Size {
+        self.size
+    }
+}
+
 const BLIT_HLSL: &str = include_str!("../render/blit.hlsl");
 
 /// Draws one RGBA frame, uploaded once, onto any number of back buffers, each with its own
@@ -311,6 +358,29 @@ impl Blitter {
     /// `placement.src` of it. Transparent pixels come out black.
     pub fn draw(&self, gpu: &Gpu, target: &BackBuffer, target_size: Size, placement: &Placement) -> windows::core::Result<()> {
         let Some((_, view, _)) = &self.texture else { return Err(windows::core::Error::empty()) };
+        self.draw_view(gpu, view, target, target_size, placement)
+    }
+
+    /// Like `draw`, from a `FrameTexture` instead of the uploaded frame.
+    pub fn draw_frame(
+        &self,
+        gpu: &Gpu,
+        frame: &FrameTexture,
+        target: &BackBuffer,
+        target_size: Size,
+        placement: &Placement,
+    ) -> windows::core::Result<()> {
+        self.draw_view(gpu, &frame.view, target, target_size, placement)
+    }
+
+    fn draw_view(
+        &self,
+        gpu: &Gpu,
+        view: &ID3D11ShaderResourceView,
+        target: &BackBuffer,
+        target_size: Size,
+        placement: &Placement,
+    ) -> windows::core::Result<()> {
         let mut rtv: Option<ID3D11RenderTargetView> = None;
         unsafe { gpu.device.CreateRenderTargetView(&target.texture, None, Some(&mut rtv))? };
         let src = placement.src;
@@ -346,8 +416,10 @@ impl Blitter {
             ctx.PSSetShaderResources(0, Some(&[Some(view.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             ctx.Draw(3, 0);
-            // Let go of the back buffer, so the swap chain can be resized later.
+            // Let go of the back buffer, so the swap chain can be resized later, and of the
+            // source, so the next video frame can be written into it.
             ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None]));
         }
         Ok(())
     }

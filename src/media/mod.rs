@@ -65,6 +65,13 @@ pub fn is_heavy_video(size: Size, fps: Option<f64>) -> bool {
     u64::from(size.width) * u64::from(size.height) > HEAVY_PIXELS || fps.is_some_and(|f| f > HEAVY_FPS)
 }
 
+/// Whether to scale and convert each frame once for every monitor (one video-processor pass)
+/// instead of once per monitor. That pays off only for videos above `HEAVY_PIXELS` on more than
+/// one monitor; for lighter videos the extra frame texture costs more memory than it saves.
+pub fn shares_frame(size: Size, monitors: usize) -> bool {
+    monitors > 1 && u64::from(size.width) * u64::from(size.height) > HEAVY_PIXELS
+}
+
 /// The non-blocking warning for a heavy video; playback goes on.
 pub fn heavy_video_message(name: &str, size: Size, fps: Option<f64>) -> String {
     let rate = fps.map(|f| format!(" at {} FPS", f.round())).unwrap_or_default();
@@ -104,6 +111,14 @@ mod tests {
         assert!(!is_heavy_video(size(1920, 1080), Some(60.0)));
         assert!(!is_heavy_video(size(2560, 1600), Some(59.94)));
         assert!(!is_heavy_video(size(2560, 1440), None));
+    }
+
+    #[test]
+    fn only_big_videos_on_several_monitors_share_a_frame() {
+        assert!(shares_frame(size(3840, 2194), 2));
+        assert!(!shares_frame(size(3840, 2194), 1));
+        assert!(!shares_frame(size(1920, 1080), 2));
+        assert!(!shares_frame(size(2560, 1600), 3));
     }
 
     #[test]

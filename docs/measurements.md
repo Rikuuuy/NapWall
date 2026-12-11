@@ -12,6 +12,31 @@ Raw numbers from `scripts/measure.ps1` (60 s window, started 10 s after launch),
   - `\\.\DISPLAY1`, laptop panel: 2880×1800 at (−2880, 0), 200% scaling, 120 Hz
   - `\\.\DISPLAY2`, external, primary: 1920×1080 at (0, 0), 100% scaling, 240 Hz
 
+## v0.1.3: real-time Media Engine and one video-processor pass for heavy videos
+
+Same machine and monitors, release build, both monitors drawing, FPS cap "source rate", "Pause on fullscreen", "Pause when desktop is covered" and "Pause on battery" off for the runs, 60 s each. `scripts/measure.ps1` now also records the GPU Video Processing engine. v0.1.2 is commit 0da246a.
+
+| Run | Build | CPU % of total | Private WS avg / max (MB) | Video Decode avg / max (%) | Video Processing avg / max (%) | Frames shown |
+|---|---|---|---|---|---|---|
+| `v012-1080p`: `sample-1080p.mp4` (30 fps) | v0.1.2 | 0.495 | 82.5 / 85.7 | 7.4 / 21 | 26.6 / 29 | 30 fps |
+| `v013-1080p` | v0.1.3 | 0.673 | **60.4 / 64.6** | 6.85 / 9 | 27.1 / 30 | 30 fps |
+| `v012-4k`: the owner's 3840×2194 120 fps file | v0.1.2 | 1.458 | 254.6 / 258.1 | 41.4 / 100 | 48.8 / 98 | 50–60 fps (stutter) |
+| `v013-4k` | v0.1.3 | 1.806 | 243.9 / 248.2 | 65.0 / 73 | 55.7 / 61 | 117–120 fps |
+
+The 1080p MP4 now meets the < 80 MB target. Frames shown per second came from a temporary counter of new frames drawn, over 10 s windows (not in the release build).
+
+What changed, and what each change did when measured alone (30 s runs):
+- **Real-time Media Engine** (`MF_MEDIA_ENGINE_REAL_TIME_MODE`): the engine queues fewer decoded frames. 1080p private WS fell from about 82 MB to 62.7 MB at the same 30 fps, and it kept looping. This is the whole 1080p gain.
+- **One video-processor pass per frame for heavy videos on several monitors**: a video above 2560×1600 is scaled and converted once into one frame texture sized for the most demanding monitor (3150×1800 for this file filled on the 2880×1800 panel), then drawn to each monitor with the existing blit shader. Before, `TransferVideoFrame` ran once per monitor. With two video-processor passes the 4K file reached only 50–60 frames per second; with one it plays at 120. Video Decode and Video Processing load go up because every frame is now decoded and shown instead of dropped. The texture costs about 23 MB of GPU memory.
+- With the FPS cap the 4K file stays even, and the video processor now works only for shown frames: cap 60 → 60.0 fps, frame gap 16.7 ms (s.d. 0.4–1.5 ms), Video Processing 28%; cap 30 → 30.0 fps, 33.3 ms (s.d. 0.6–1.0 ms), 13%; cap 15 → 15.0 fps, 66.7 ms (s.d. 0.8–2.0 ms), 6%. Video Decode stays at 62–65% under every cap, because the decoder still decodes every frame.
+
+Tried and dropped:
+- The shared frame texture for light videos: for the 1080p sample it cut Video Processing from 27% to 8% but added about 9.5 MB of private WS (72.2 MB instead of 62.7 MB). Light videos keep one `TransferVideoFrame` per monitor.
+- `MF_MEDIA_ENGINE_FORCEMUTE`: no measurable change in memory or loaded modules.
+- Audio: the engine was already muted, and every audio stream is turned off with `SetStreamSelection` + `ApplyStreamSelections` when the metadata loads. The Media Engine still loads `MSAudDecMFT.dll` (for the 4K file, which has audio) and `AudioSes.dll` before that point; no mechanism in the Media Engine API was found that stops this.
+- Swap chains already used 2 buffers, so nothing changed there.
+
+The 4K file's memory stays at about 245–315 MB across runs: Media Foundation's decoder and video-processor surfaces for a 4K frame. Decode load of a 4K 120 fps file can only fall by converting the file to a lower resolution or frame rate, which NapWallpaper does not do.
 ## Playing
 
 Targets: CPU < 3% of total, private working set < 80 MB, and for MP4 decode on the GPU Video Decode engine.
@@ -52,6 +77,7 @@ Not a design target (the targets are for 1080p), recorded separately. File: 3840
 
 NapWallpaper now shows a non-blocking warning for videos above 2560×1600 or 61 FPS and suggests a 1080p or 1440p, 30–60 FPS version.
 ## Missed target: MP4 private working set
+Met since v0.1.3 (60.4 / 64.6 MB, see above). The analysis below is for v0.1.0–v0.1.2.
 
 The MP4 run peaks at 85.0 MB (85.7 MB on the final build) against the 80 MB target. The target is unchanged.
 

@@ -28,6 +28,7 @@ pub struct TrayMenuState {
     pub pause_on_fullscreen: bool,
     pub pause_when_covered: bool,
     pub pause_on_battery: bool,
+    pub start_with_windows: bool,
 }
 
 /// The tray icon; removed when dropped.
@@ -175,6 +176,7 @@ fn build_menu(s: &TrayMenuState) -> windows::core::Result<HMENU> {
         item(menu, MenuCommand::TogglePauseOnFullscreen, "Pause on fullscreen", s.pause_on_fullscreen)?;
         item(menu, MenuCommand::TogglePauseWhenCovered, "Pause when desktop is covered", s.pause_when_covered)?;
         item(menu, MenuCommand::TogglePauseOnBattery, "Pause on battery", s.pause_on_battery)?;
+        item(menu, MenuCommand::ToggleStartWithWindows, "Start with Windows", s.start_with_windows)?;
         AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
         item(menu, MenuCommand::Exit, "Exit", false)?;
         Ok(menu)

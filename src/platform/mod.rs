@@ -7,6 +7,7 @@ pub mod mf;
 pub mod mf_encode;
 pub mod monitor;
 pub mod process;
+pub mod registry;
 pub mod tray;
 pub mod wait;
 pub mod watch;

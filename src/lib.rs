@@ -4,6 +4,7 @@
 pub mod platform;
 
 mod app;
+pub mod autostart;
 pub mod args;
 pub mod config;
 pub mod fit;

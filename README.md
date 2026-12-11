@@ -32,9 +32,9 @@ NapWallpaper is a single portable `.exe`. There is no installer, and nothing els
 3. Double-click it. The exe is not code-signed, so on the first run Windows SmartScreen may say "Windows protected your PC". Choose **More info → Run anyway**. You can also build it yourself (see [Build](#build)).
 4. A tray icon appears. Right-click it and choose **Choose wallpaper…**.
 
-**Start with Windows:** this isn't built in yet. As a workaround, press `Win+R`, type `shell:startup`, and put a shortcut to `napwallpaper.exe` in the folder that opens.
+**Start with Windows:** right-click the tray icon and check **Start with Windows**. It is off by default and then shows up in Task Manager > Startup apps. Keep the exe where it is; if you move it, start it once from the new place and the startup entry follows. If the option doesn't work for you, press `Win+R`, type `shell:startup`, and put a shortcut to `napwallpaper.exe` in the folder that opens.
 
-**Uninstall:** choose **Exit** from the tray menu, then delete `napwallpaper.exe` and the `%APPDATA%\NapWallpaper` folder.
+**Uninstall:** uncheck **Start with Windows** in the tray menu (or remove NapWallpaper in Task Manager > Startup apps), choose **Exit**, then delete `napwallpaper.exe` and the `%APPDATA%\NapWallpaper` folder.
 
 Requirements: Windows 11 on x64. Windows 10 is untested. H.264 MP4 works out of the box; HEVC and AV1 need the matching video extensions from the Microsoft Store and a GPU that can decode them.
 

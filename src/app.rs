@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::args::parse_args;
+use crate::autostart::{self, REAL_KEYS};
 use crate::config::{Config, config_path, load_from, save_to};
 use crate::diag;
 use crate::layout::{LayoutAction, MonitorChange, layout_action, monitor_changes};
@@ -18,6 +19,7 @@ use crate::platform::monitor::{MonitorInfo, all_monitors};
 use crate::platform::process::{
     install_console_handler, install_crash_handlers, set_dpi_awareness, signal_cleanup_done, single_instance,
 };
+use crate::platform::registry::exe_path;
 use crate::platform::tray::{Tray, TrayMenuState};
 use crate::platform::watch::{self, Watchers};
 use crate::platform::window::{Ui, UiEvent, WallpaperWindow, WindowHandle};
@@ -127,6 +129,10 @@ pub fn run() -> i32 {
         walls: Vec::new(),
         next_id: 0,
     };
+    // The exe may have been moved or replaced since Start with Windows was turned on.
+    if let Err(e) = exe_path().and_then(|exe| autostart::repair(&REAL_KEYS, &exe)) {
+        show_error(app.ui, &format!("Could not update Start with Windows: {e}"));
+    }
     if let Err(e) = app.reattach() {
         show_error(app.ui, &e.to_string());
     }
@@ -263,6 +269,9 @@ impl App {
             pause_on_fullscreen: self.config.pause_on_fullscreen,
             pause_when_covered: self.config.pause_when_covered,
             pause_on_battery: self.config.pause_on_battery,
+            start_with_windows: autostart::is_enabled(&REAL_KEYS)
+                .map_err(|e| diag!("reading Start with Windows failed: {e}"))
+                .unwrap_or(false),
         }
     }
 
@@ -298,6 +307,12 @@ impl App {
             MenuCommand::TogglePauseOnFullscreen => self.flip_toggle(|c| &mut c.pause_on_fullscreen),
             MenuCommand::TogglePauseWhenCovered => self.flip_toggle(|c| &mut c.pause_when_covered),
             MenuCommand::TogglePauseOnBattery => self.flip_toggle(|c| &mut c.pause_on_battery),
+            MenuCommand::ToggleStartWithWindows => {
+                let on = !self.menu_state().start_with_windows;
+                if let Err(e) = exe_path().and_then(|exe| autostart::set_enabled(&REAL_KEYS, on, &exe)) {
+                    show_error(self.ui, &format!("Could not change Start with Windows: {e}"));
+                }
+            }
             MenuCommand::Exit => self.exit(),
         }
     }

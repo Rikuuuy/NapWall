@@ -12,11 +12,12 @@ pub enum MenuCommand {
     TogglePauseOnFullscreen,
     TogglePauseWhenCovered,
     TogglePauseOnBattery,
+    ToggleStartWithWindows,
     Exit,
 }
 
 impl MenuCommand {
-    pub const ALL: [MenuCommand; 15] = [
+    pub const ALL: [MenuCommand; 16] = [
         MenuCommand::ChooseFile,
         MenuCommand::TogglePause,
         MenuCommand::Fit(FitMode::Fill),
@@ -31,6 +32,7 @@ impl MenuCommand {
         MenuCommand::TogglePauseOnFullscreen,
         MenuCommand::TogglePauseWhenCovered,
         MenuCommand::TogglePauseOnBattery,
+        MenuCommand::ToggleStartWithWindows,
         MenuCommand::Exit,
     ];
 
@@ -51,6 +53,7 @@ impl MenuCommand {
             MenuCommand::TogglePauseOnFullscreen => 30,
             MenuCommand::TogglePauseWhenCovered => 31,
             MenuCommand::TogglePauseOnBattery => 32,
+            MenuCommand::ToggleStartWithWindows => 33,
             MenuCommand::Exit => 99,
         }
     }

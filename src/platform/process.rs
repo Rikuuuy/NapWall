@@ -28,9 +28,9 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// `None` when another Napwall already runs in this session.
+/// `None` when another NapWallpaper already runs in this session.
 pub fn single_instance() -> Option<InstanceGuard> {
-    match unsafe { CreateMutexW(None, true, w!("Local\\Napwall.SingleInstance")) } {
+    match unsafe { CreateMutexW(None, true, w!("Local\\NapWallpaper.SingleInstance")) } {
         Ok(handle) => {
             let guard = InstanceGuard(handle);
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS { None } else { Some(guard) }

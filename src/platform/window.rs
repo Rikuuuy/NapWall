@@ -131,12 +131,12 @@ impl Ui {
     pub fn create() -> windows::core::Result<Ui> {
         let instance = instance()?;
         TASKBAR_CREATED.store(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }, Ordering::SeqCst);
-        register_class(instance, w!("NapwallController"), Some(controller_proc))?;
+        register_class(instance, w!("NapWallpaperController"), Some(controller_proc))?;
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
-                w!("NapwallController"),
-                w!("Napwall"),
+                w!("NapWallpaperController"),
+                w!("NapWallpaper"),
                 WS_POPUP,
                 0,
                 0,
@@ -327,7 +327,7 @@ impl WallpaperWindow {
     /// Creates a hidden wallpaper window under `host` covering `screen_rect` (physical pixels).
     pub fn create_attached(host: &Host, screen_rect: Rect) -> Result<WallpaperWindow, AttachError> {
         let instance = instance()?;
-        register_class(instance, w!("NapwallWallpaper"), Some(wallpaper_proc))?;
+        register_class(instance, w!("NapWallpaperWindow"), Some(wallpaper_proc))?;
         let r = to_host_client(screen_rect, host_client_origin(host));
         let ex_style = match host {
             Host::Raised { .. } => WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -336,8 +336,8 @@ impl WallpaperWindow {
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
-                w!("NapwallWallpaper"),
-                w!("Napwall wallpaper"),
+                w!("NapWallpaperWindow"),
+                w!("NapWallpaper wallpaper"),
                 WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 r.left,
                 r.top,
@@ -412,7 +412,7 @@ impl WallpaperWindow {
             if w == self.hwnd {
                 return true;
             }
-            if !class_is(w, "NapwallWallpaper") {
+            if !class_is(w, "NapWallpaperWindow") {
                 return false;
             }
             next = unsafe { GetWindow(w, GW_HWNDNEXT) };

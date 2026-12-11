@@ -63,7 +63,7 @@ impl fmt::Display for AttachError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AttachError::NoDesktop => f.write_str(
-                "Napwall couldn't find the Windows desktop. It will try again when Explorer restarts.",
+                "NapWallpaper couldn't find the Windows desktop. It will try again when Explorer restarts.",
             ),
             AttachError::Win32(e) => write!(f, "Windows error while attaching the wallpaper: {e}"),
         }
@@ -201,7 +201,7 @@ unsafe extern "system" fn restore_in_shell_window(window: HWND, lparam: LPARAM) 
 unsafe extern "system" fn hide_own_wallpaper(window: HWND, lparam: LPARAM) -> BOOL {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    if pid as isize == lparam.0 && class_is(window, "NapwallWallpaper") {
+    if pid as isize == lparam.0 && class_is(window, "NapWallpaperWindow") {
         let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
     }
     TRUE

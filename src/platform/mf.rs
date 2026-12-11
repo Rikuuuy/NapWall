@@ -352,7 +352,7 @@ mod tests {
         let _com = ComGuard::init_mta().unwrap();
         let _mf = MfRuntime::start().unwrap();
         let gpu = Gpu::create().unwrap();
-        let path = std::env::temp_dir().join(format!("napwall-bad-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("napwallpaper-bad-{}.mp4", std::process::id()));
         std::fs::write(&path, [0xAB; 4096]).unwrap();
         let (tx, rx) = mpsc::channel();
         let player = VideoPlayer::open(&gpu, &path, Box::new(move |e| drop(tx.send(e))));

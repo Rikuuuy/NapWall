@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-  Checks whether the Napwall test pattern is visible on every monitor's desktop.
+  Checks whether the NapWallpaper test pattern is visible on every monitor's desktop.
 .DESCRIPTION
   Samples an 8x8 grid per screen, keeps only points where the desktop itself is visible
   (the root window under the point is Progman or WorkerW), and counts how many of them show
   a test-pattern color (#2040A0 background or #FF00FF bar, +-24 per channel). Also saves a
-  50% screenshot of the virtual screen to target/probe/<Label>.png and counts napwall
+  50% screenshot of the virtual screen to target/probe/<Label>.png and counts napwallpaper
   windows that could show up in Alt-Tab.
   Exit codes: 0 pass, 1 fail, 2 inconclusive (a screen had no visible desktop point).
 #>
@@ -23,7 +23,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-public static class NapwallProbe {
+public static class NapWallpaperProbe {
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
 
@@ -67,8 +67,8 @@ public static class NapwallProbe {
 
 # Physical coordinates: per-monitor aware v2, set before WinForms/Drawing load.
 $perMonitorV2 = [IntPtr](-4)
-[void][NapwallProbe]::SetProcessDpiAwarenessContext($perMonitorV2)
-[void][NapwallProbe]::SetThreadDpiAwarenessContext($perMonitorV2)
+[void][NapWallpaperProbe]::SetProcessDpiAwarenessContext($perMonitorV2)
+[void][NapWallpaperProbe]::SetThreadDpiAwarenessContext($perMonitorV2)
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -98,7 +98,7 @@ foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
         for ($j = 0; $j -lt 8; $j++) {
             $x = [int]($b.Left + ($i + 0.5) * $b.Width / 8)
             $y = [int]($b.Top + ($j + 0.5) * $b.Height / 8)
-            $root = [NapwallProbe]::RootClassAt($x, $y)
+            $root = [NapWallpaperProbe]::RootClassAt($x, $y)
             if ($root -ne 'Progman' -and $root -ne 'WorkerW') { continue }
             $kept++
             $pixelGfx.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size 1, 1), $copyOp)
@@ -132,8 +132,8 @@ $halfGfx.DrawImage($full, 0, 0, $half.Width, $half.Height)
 $half.Save($shotPath, [System.Drawing.Imaging.ImageFormat]::Png)
 $halfGfx.Dispose(); $half.Dispose(); $fullGfx.Dispose(); $full.Dispose()
 
-$pids = @(Get-Process -Name napwall -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
-$altTab = [NapwallProbe]::CountAltTabCandidates([uint32[]]$pids)
+$pids = @(Get-Process -Name napwallpaper -ErrorAction SilentlyContinue | ForEach-Object { [uint32]$_.Id })
+$altTab = [NapWallpaperProbe]::CountAltTabCandidates([uint32[]]$pids)
 
 [pscustomobject]@{
     label              = $Label

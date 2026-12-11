@@ -1,4 +1,4 @@
-//! Napwall: a lightweight animated MP4/GIF wallpaper for Windows.
+//! NapWallpaper: a lightweight animated MP4/GIF wallpaper for Windows.
 #![deny(unsafe_code)]
 #[allow(unsafe_code)]
 pub mod platform;
@@ -17,12 +17,12 @@ pub mod pause;
 pub mod render;
 pub mod startup;
 
-/// Prints `napwall: <msg>` to stderr in debug builds; does nothing in release builds.
+/// Prints `napwallpaper: <msg>` to stderr in debug builds; does nothing in release builds.
 #[macro_export]
 macro_rules! diag {
     ($($t:tt)*) => {
         if cfg!(debug_assertions) {
-            eprintln!("napwall: {}", format_args!($($t)*))
+            eprintln!("napwallpaper: {}", format_args!($($t)*))
         }
     };
 }

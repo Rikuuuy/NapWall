@@ -1,8 +1,8 @@
 # Desktop integration: spike findings
 
-Napwall draws its wallpaper in its own windows, placed inside Explorer's desktop window tree so that the desktop icons stay on top and keep working. Milestone 0 was a spike to find out how that works on a current Windows 11 build before any video code was written. This file records what the spike showed on real hardware.
+NapWallpaper draws its wallpaper in its own windows, placed inside Explorer's desktop window tree so that the desktop icons stay on top and keep working. Milestone 0 was a spike to find out how that works on a current Windows 11 build before any video code was written. This file records what the spike showed on real hardware.
 
-The spike app is `napwall --test-pattern`: a blue (`#2040A0`) background with a moving magenta (`#FF00FF`) bar, drawn with Direct3D 11 on every monitor. `scripts/probe-desktop.ps1` takes a screenshot of the whole virtual screen and samples points on each monitor to check whether the pattern (or the normal wallpaper) is showing there.
+The spike app is `napwallpaper --test-pattern`: a blue (`#2040A0`) background with a moving magenta (`#FF00FF`) bar, drawn with Direct3D 11 on every monitor. `scripts/probe-desktop.ps1` takes a screenshot of the whole virtual screen and samples points on each monitor to check whether the pattern (or the normal wallpaper) is showing there.
 
 ## Tested on
 
@@ -19,24 +19,24 @@ desktop snapshot: ShellSnapshot { progman: 65900, defview: Some(65904), defview_
 desktop host: Raised { progman: 65900, defview: 65904 }
 ```
 
-This is the layout Windows 11 24H2 introduced. Older builds use the **Classic** layout: after `Progman` receives message `0x052C`, DefView moves into a top-level `WorkerW` and the wallpaper goes into the next top-level `WorkerW`. Napwall still supports Classic (`Host::Classic`), but it was not exercised on this machine.
+This is the layout Windows 11 24H2 introduced. Older builds use the **Classic** layout: after `Progman` receives message `0x052C`, DefView moves into a top-level `WorkerW` and the wallpaper goes into the next top-level `WorkerW`. NapWallpaper still supports Classic (`Host::Classic`), but it was not exercised on this machine.
 
 ## Attach strategy used
 
 On the Raised layout each wallpaper window is a `WS_CHILD` of `Progman` with `WS_EX_LAYERED` (alpha 255 through `SetLayeredWindowAttributes`) and `WS_EX_NOACTIVATE`, placed in the z-order directly below `SHELLDLL_DefView`. The icons draw on top, and clicks on the desktop go to DefView as usual. A child of `Progman` that is not layered is not drawn at all on this layout.
 
-Windows only allows layered child windows for programs whose manifest says they support Windows 8 or later. Without one, `CreateWindowExW` failed with "The handle is invalid" (`0x80070006`). The crate therefore embeds `napwall.manifest` (declaring Windows 8, 8.1 and 10/11 support) through `build.rs` with `/MANIFEST:EMBED /MANIFESTINPUT`. Anyone copying this technique needs the same manifest.
+Windows only allows layered child windows for programs whose manifest says they support Windows 8 or later. Without one, `CreateWindowExW` failed with "The handle is invalid" (`0x80070006`). The crate therefore embeds `napwallpaper.manifest` (declaring Windows 8, 8.1 and 10/11 support) through `build.rs` with `/MANIFEST:EMBED /MANIFESTINPUT`. Anyone copying this technique needs the same manifest.
 
-`Progman` also has a `WorkerW` child of its own, holding the static wallpaper. On this build the z-order of Progman's children is `SHELLDLL_DefView > NapwallWallpaper (one per monitor) > WorkerW`. When the Windows wallpaper changes, Explorer puts its `WorkerW` back directly below DefView, which covers Napwall's windows completely. The owner hit this at the Milestone 0 gate (item 8): the pattern vanished after a wallpaper change in Settings. Napwall now handles it in two parts:
+`Progman` also has a `WorkerW` child of its own, holding the static wallpaper. On this build the z-order of Progman's children is `SHELLDLL_DefView > NapWallpaperWindow (one per monitor) > WorkerW`. When the Windows wallpaper changes, Explorer puts its `WorkerW` back directly below DefView, which covers NapWallpaper's windows completely. The owner hit this at the Milestone 0 gate (item 8): the pattern vanished after a wallpaper change in Settings. NapWallpaper now handles it in two parts:
 
 - An out-of-context WinEvent hook on Explorer's process (`EVENT_OBJECT_CREATE..EVENT_OBJECT_REORDER`, filtered to windows directly under the host) arms the same 300 ms layout debounce that display changes use. Explorer's own events are the only ones that reach it, and they are rare, so this adds no polling.
 - The layout check moves every wallpaper window back directly below DefView when anything other than another wallpaper window sits between them. When the order is already right, the z-order is left alone, so the check does not trigger itself.
 
-Reproduced without changing the owner's wallpaper: moving Explorer's `WorkerW` directly below DefView hid the pattern on both monitors (probe ratio 0). After one layout check the order was `DefView > NapwallWallpaper > NapwallWallpaper > WorkerW` again and the pattern was back on both monitors (ratio 1).
+Reproduced without changing the owner's wallpaper: moving Explorer's `WorkerW` directly below DefView hid the pattern on both monitors (probe ratio 0). After one layout check the order was `DefView > NapWallpaperWindow > NapWallpaperWindow > WorkerW` again and the pattern was back on both monitors (ratio 1).
 
 The planned fallback for the Raised layout (putting the window into a `WorkerW` inside `Progman`) was not needed and is not implemented.
 
-The wallpaper windows never show in Alt-Tab or on the taskbar: they are child windows, and the hidden controller window is a `WS_EX_TOOLWINDOW`. The probe counted 0 Alt-Tab candidates from Napwall on every run.
+The wallpaper windows never show in Alt-Tab or on the taskbar: they are child windows, and the hidden controller window is a `WS_EX_TOOLWINDOW`. The probe counted 0 Alt-Tab candidates from NapWallpaper on every run.
 
 ## Swap chain kind
 
@@ -48,18 +48,18 @@ Each wallpaper window is created hidden and only shown after its first successfu
 
 ## Restore on exit
 
-`repaint_desktop()` alone left a clean desktop on every monitor. It calls `RedrawWindow` (invalidate, erase, all children, update now) on `Progman` and on every top-level `WorkerW`. On a normal exit Napwall stops the render thread, destroys every wallpaper window and then repaints. After `taskkill /im napwall.exe` (a normal close, not `/f`), the probe found the normal wallpaper on both monitors with nothing stale left (Tasks 3, 4 and 5).
+`repaint_desktop()` alone left a clean desktop on every monitor. It calls `RedrawWindow` (invalidate, erase, all children, update now) on `Progman` and on every top-level `WorkerW`. On a normal exit NapWallpaper stops the render thread, destroys every wallpaper window and then repaints. After `taskkill /im napwallpaper.exe` (a normal close, not `/f`), the probe found the normal wallpaper on both monitors with nothing stale left (Tasks 3, 4 and 5).
 
-For the cases where Napwall cannot run its normal exit:
+For the cases where NapWallpaper cannot run its normal exit:
 
-- **Crash.** A panic hook and an unhandled-exception filter call `emergency_restore()`, which hides this process's `NapwallWallpaper` windows under `Progman`/`WorkerW` and repaints. Windows then destroys the windows when the process ends.
-- **Hard kill** (Task Manager → End task). Nothing can run, so a frozen frame may stay until something repaints the desktop. On the next start, Napwall calls `repaint_desktop()` before attaching, which clears it.
+- **Crash.** A panic hook and an unhandled-exception filter call `emergency_restore()`, which hides this process's `NapWallpaperWindow` windows under `Progman`/`WorkerW` and repaints. Windows then destroys the windows when the process ends.
+- **Hard kill** (Task Manager → End task). Nothing can run, so a frozen frame may stay until something repaints the desktop. On the next start, NapWallpaper calls `repaint_desktop()` before attaching, which clears it.
 - **Logoff or shutdown.** `WM_ENDSESSION` runs the normal exit sequence synchronously, before the session ends.
-- **Explorer restart.** Explorer's death destroys the wallpaper windows. Napwall drops its surfaces and attaches again when Explorer broadcasts `TaskbarCreated`.
+- **Explorer restart.** Explorer's death destroys the wallpaper windows. NapWallpaper drops its surfaces and attaches again when Explorer broadcasts `TaskbarCreated`.
 
 ## Monitors
 
-Napwall creates one wallpaper window and one swap chain per monitor, all on the one D3D11 device. Monitors are identified by their GDI device name. Layout tested (laptop docked, external monitor primary):
+NapWallpaper creates one wallpaper window and one swap chain per monitor, all on the one D3D11 device. Monitors are identified by their GDI device name. Layout tested (laptop docked, external monitor primary):
 
 | Device | Monitor | Rect (physical px, virtual screen) | Scaling | Refresh |
 | --- | --- | --- | --- | --- |
@@ -70,23 +70,23 @@ The process is per-monitor-DPI-aware (v2), so all sizes are physical pixels. The
 
 The external monitor reports 240 Hz. The render thread ticks at the fastest drawing monitor's refresh, so the test pattern presents at 240 Hz on both monitors. The FPS cap and the measurements in later milestones cover what that costs.
 
-Display changes (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_SETTINGCHANGE` for the work area or the wallpaper) start a 300 ms one-shot debounce timer. When it fires, Napwall compares the monitors it has with the current ones: a monitor that is gone loses its window, a new one gets a window, a changed size or refresh rate resizes that monitor's swap chain, and every remaining window is moved, because `Progman`'s client origin shifts when a monitor left of or above the primary comes or goes. If the host itself is no longer valid, Napwall attaches from scratch. With no monitors at all, no window and no surface is left, and the render timer stays cancelled.
+Display changes (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_SETTINGCHANGE` for the work area or the wallpaper) start a 300 ms one-shot debounce timer. When it fires, NapWallpaper compares the monitors it has with the current ones: a monitor that is gone loses its window, a new one gets a window, a changed size or refresh rate resizes that monitor's swap chain, and every remaining window is moved, because `Progman`'s client origin shifts when a monitor left of or above the primary comes or goes. If the host itself is no longer valid, NapWallpaper attaches from scratch. With no monitors at all, no window and no surface is left, and the render timer stays cancelled.
 
-**Hot-plug finding (Milestone 0 gate, item 6).** After the external monitor was unplugged and plugged back in, the external showed only the normal wallpaper. The laptop panel showed a 1920×1080 blue rectangle in its top-left corner and the normal wallpaper everywhere else. The window tree of that broken run explained it. Progman was already back at (−2880, 0)–(1920, 1800), but the external's window sat at (−2880, 0)–(−960, 1080) and the panel's window at (−5760, 0)–(−2880, 1800), fully off screen. When the 300 ms debounce fired, Explorer had not yet moved `Progman` back to the new virtual-screen origin. Its client origin still read (0, 0), the laptop-only origin, so both windows were placed for that origin. Child positions are relative to the parent, so when Explorer then moved `Progman` to (−2880, 0), both windows moved 2880 px left with it. Napwall now places its windows for the virtual screen's top-left (`SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`), which is where Explorer puts `Progman`'s client origin once it catches up. When the two differ at placement time, it logs `host origin (..) lags the virtual screen (..)`. In steady state they are equal, so placement does not change.
+**Hot-plug finding (Milestone 0 gate, item 6).** After the external monitor was unplugged and plugged back in, the external showed only the normal wallpaper. The laptop panel showed a 1920×1080 blue rectangle in its top-left corner and the normal wallpaper everywhere else. The window tree of that broken run explained it. Progman was already back at (−2880, 0)–(1920, 1800), but the external's window sat at (−2880, 0)–(−960, 1080) and the panel's window at (−5760, 0)–(−2880, 1800), fully off screen. When the 300 ms debounce fired, Explorer had not yet moved `Progman` back to the new virtual-screen origin. Its client origin still read (0, 0), the laptop-only origin, so both windows were placed for that origin. Child positions are relative to the parent, so when Explorer then moved `Progman` to (−2880, 0), both windows moved 2880 px left with it. NapWallpaper now places its windows for the virtual screen's top-left (`SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`), which is where Explorer puts `Progman`'s client origin once it catches up. When the two differ at placement time, it logs `host origin (..) lags the virtual screen (..)`. In steady state they are equal, so placement does not change.
 
-What the agent checked without disturbing the desktop: posting `TaskbarCreated` to Napwall's own controller window gave a full re-attach with new surfaces on both monitors and the pattern back on both. Posting `WM_DISPLAYCHANGE` gave "layout changed: []" (no changes) with the pattern still on both. A second copy of Napwall exited on its own with code 0 after 55 ms, and the first copy kept drawing. Real hot-plug, lid close, Explorer restarts and scaling changes disturb the desktop session, so the owner checks them by hand at the Milestone 0 gate.
+What the agent checked without disturbing the desktop: posting `TaskbarCreated` to NapWallpaper's own controller window gave a full re-attach with new surfaces on both monitors and the pattern back on both. Posting `WM_DISPLAYCHANGE` gave "layout changed: []" (no changes) with the pattern still on both. A second copy of NapWallpaper exited on its own with code 0 after 55 ms, and the first copy kept drawing. Real hot-plug, lid close, Explorer restarts and scaling changes disturb the desktop session, so the owner checks them by hand at the Milestone 0 gate.
 
 ## Known gaps
 
 - The Classic layout (DefView in a top-level `WorkerW`) is implemented but untested; this machine only has the Raised layout. Windows 10 is untested.
-- After a hard kill, the last frame can stay on screen until Napwall starts again or something else repaints the desktop.
+- After a hard kill, the last frame can stay on screen until NapWallpaper starts again or something else repaints the desktop.
 - A panic on the UI thread in a release build aborts the process right after `emergency_restore()` queues the hides, so the cleanup then relies on Windows destroying the windows when the process ends.
-- After an Explorer restart, `TaskbarCreated` could arrive before DefView exists. Napwall then stays detached until the next `TaskbarCreated` or display change.
+- After an Explorer restart, `TaskbarCreated` could arrive before DefView exists. NapWallpaper then stays detached until the next `TaskbarCreated` or display change.
 - The test pattern runs at the fastest monitor's refresh rate (240 Hz here), without an FPS cap.
 - The probe cannot see desktop icons on this machine, so the icons being on top of the wallpaper was checked by hand.
 - Window placement assumes that Explorer keeps `Progman`'s client origin at the virtual screen's top-left, which held on every run here. If a future build breaks that, the `lags the virtual screen` log line shows it.
 - The agent could only reproduce the wallpaper-change cover by moving Explorer's `WorkerW` by hand. A real wallpaper change and a real replug were checked once by the owner at the gate (both passed), on this one machine.
-- Intermittent, not reproduced: once, during the Task 19 measurements (release build, after a tray Pause and Resume, then both monitors covered, then the laptop panel uncovered), the laptop wallpaper stayed frozen while the tooltip said "playing". GPU Video Decode was 0% and CPU about 0.03 s per 5 s. The visible windows left the panel uncovered, "Pause on fullscreen" was off and `SHQueryUserNotificationState` returned 5 (not fullscreen). Two debug-build runs (uncover by minimize and by restore) and the exact release sequence repeated later all played normally: the debug log shows `Play` and the first new frame 31 ms later. A Media Engine probe paused 65 s mid-clip and right before the loop point resumed at once. Cause unknown; choosing Pause and Resume from the tray, or restarting Napwall, is the workaround.
+- Intermittent, not reproduced: once, during the Task 19 measurements (release build, after a tray Pause and Resume, then both monitors covered, then the laptop panel uncovered), the laptop wallpaper stayed frozen while the tooltip said "playing". GPU Video Decode was 0% and CPU about 0.03 s per 5 s. The visible windows left the panel uncovered, "Pause on fullscreen" was off and `SHQueryUserNotificationState` returned 5 (not fullscreen). Two debug-build runs (uncover by minimize and by restore) and the exact release sequence repeated later all played normally: the debug log shows `Play` and the first new frame 31 ms later. A Media Engine probe paused 65 s mid-clip and right before the loop point resumed at once. Cause unknown; choosing Pause and Resume from the tray, or restarting NapWallpaper, is the workaround.
 - The heavy-video tray notification (a video above 2560×1600 or 61 FPS) did not appear for the owner at the final gate, neither on screen nor in Notification Center, although toasts are enabled. Playback is not affected. Cause not found; the owner accepted it as non-blocking.
 - On this Modern Standby laptop Windows sends no APM suspend/resume messages, only `PBT_POWERSETTINGCHANGE`. Sleep is covered by the session lock instead: closing the lid locks the session and pauses playback, and unlocking resumes it.
 

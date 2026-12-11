@@ -46,9 +46,9 @@ fn pick(owner: WindowHandle) -> windows::core::Result<Option<PathBuf>> {
     }
 }
 
-/// A modal warning box titled "Napwall".
+/// A modal warning box titled "NapWallpaper".
 pub fn show_error(owner: WindowHandle, text: &str) {
     unsafe {
-        MessageBoxW(Some(owner.hwnd()), &HSTRING::from(text), w!("Napwall"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+        MessageBoxW(Some(owner.hwnd()), &HSTRING::from(text), w!("NapWallpaper"), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
     }
 }

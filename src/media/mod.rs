@@ -1,10 +1,10 @@
-//! Media files: which kinds Napwall plays, and the errors the user sees.
+//! Media files: which kinds NapWallpaper plays, and the errors the user sees.
 pub mod gif;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::geom::Size;
-/// The kinds of file Napwall plays, chosen by extension.
+/// The kinds of file NapWallpaper plays, chosen by extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MediaKind {
     Mp4,
@@ -23,16 +23,16 @@ impl fmt::Display for MediaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedExtension { name } => {
-                write!(f, "Napwall can't play \"{name}\". Choose an .mp4 or .gif file.")
+                write!(f, "NapWallpaper can't play \"{name}\". Choose an .mp4 or .gif file.")
             }
             Self::NotFound { path } => write!(
                 f,
-                "Napwall couldn't find \"{}\". Choose the file again from the tray menu.",
+                "NapWallpaper couldn't find \"{}\". Choose the file again from the tray menu.",
                 path.display()
             ),
             Self::UnsupportedCodec { name } => write!(
                 f,
-                "\"{name}\" uses a video format this PC can't decode. Napwall plays H.264 MP4 files; other formats need a Windows codec extension."
+                "\"{name}\" uses a video format this PC can't decode. NapWallpaper plays H.264 MP4 files; other formats need a Windows codec extension."
             ),
             Self::Corrupt { name } => write!(
                 f,
@@ -40,7 +40,7 @@ impl fmt::Display for MediaError {
             ),
             Self::GifTooLarge { name, width, height } => write!(
                 f,
-                "\"{name}\" is {width}×{height}. Napwall plays GIFs up to 2560×1440."
+                "\"{name}\" is {width}×{height}. NapWallpaper plays GIFs up to 2560×1440."
             ),
         }
     }
@@ -54,12 +54,12 @@ pub fn media_kind(path: &Path) -> Result<MediaKind, MediaError> {
         _ => Err(MediaError::UnsupportedExtension { name: display_name(path) }),
     }
 }
-/// Most pixels per frame Napwall is built for: 2560×1600, which covers 1440p and 16:10 panels.
+/// Most pixels per frame NapWallpaper is built for: 2560×1600, which covers 1440p and 16:10 panels.
 pub const HEAVY_PIXELS: u64 = 2560 * 1600;
-/// Highest frame rate Napwall is built for, with slack for 60.0x rates.
+/// Highest frame rate NapWallpaper is built for, with slack for 60.0x rates.
 pub const HEAVY_FPS: f64 = 61.0;
 
-/// Whether a video is heavier than Napwall's targets (more than 2560×1600 pixels or above
+/// Whether a video is heavier than NapWallpaper's targets (more than 2560×1600 pixels or above
 /// 60 FPS), so it may stutter and use more power. An unknown frame rate is not heavy.
 pub fn is_heavy_video(size: Size, fps: Option<f64>) -> bool {
     u64::from(size.width) * u64::from(size.height) > HEAVY_PIXELS || fps.is_some_and(|f| f > HEAVY_FPS)
@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn other_extensions_are_rejected_with_readable_copy() {
         let e = media_kind(Path::new(r"C:\w\notes.txt")).unwrap_err();
-        assert_eq!(e.to_string(), "Napwall can't play \"notes.txt\". Choose an .mp4 or .gif file.");
+        assert_eq!(e.to_string(), "NapWallpaper can't play \"notes.txt\". Choose an .mp4 or .gif file.");
     }
     fn size(width: u32, height: u32) -> Size {
         Size { width, height }

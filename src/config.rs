@@ -1,4 +1,4 @@
-//! User settings: TOML at `%APPDATA%\Napwall\config.toml`, falling back to defaults.
+//! User settings: TOML at `%APPDATA%\NapWallpaper\config.toml`, falling back to defaults.
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use crate::diag;
 use crate::fit::FitMode;
 use crate::pacing::FpsCap;
 
-/// Everything Napwall remembers between runs. Missing keys take their default.
+/// Everything NapWallpaper remembers between runs. Missing keys take their default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -32,9 +32,28 @@ impl Default for Config {
     }
 }
 
-/// `%APPDATA%\Napwall\config.toml`, or `None` if `APPDATA` is not set.
+/// Settings folder name used up to v0.1.0, when the app was called Napwall.
+const LEGACY_DIR: &str = "Napwall";
+
+/// `%APPDATA%\NapWallpaper\config.toml`, or `None` if `APPDATA` is not set.
+/// Copies the v0.1.0 settings over once if only the old file exists.
 pub fn config_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("Napwall").join("config.toml"))
+    let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
+    let path = appdata.join("NapWallpaper").join("config.toml");
+    migrate_legacy(&appdata.join(LEGACY_DIR).join("config.toml"), &path);
+    Some(path)
+}
+
+/// Copies `old` to `new` when `new` is missing and `old` exists; leaves `old` in place.
+fn migrate_legacy(old: &Path, new: &Path) {
+    if new.exists() || !old.is_file() {
+        return;
+    }
+    let result = new.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::copy(old, new));
+    match result {
+        Ok(_) => diag!("config: copied {} to {}", old.display(), new.display()),
+        Err(e) => diag!("config: copying {}: {e}", old.display()),
+    }
 }
 
 /// Reads the config at `path`; any read or parse error gives the defaults.
@@ -68,7 +87,7 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("napwall-test-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("napwallpaper-test-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -129,9 +148,32 @@ mod tests {
 
     #[test]
     fn save_creates_the_missing_directory() {
-        let p = temp_dir("mkdir").join("Napwall").join("config.toml");
+        let p = temp_dir("mkdir").join("NapWallpaper").join("config.toml");
         save_to(&p, &Config::default()).unwrap();
         assert!(p.exists());
+    }
+
+    #[test]
+    fn legacy_config_is_copied_only_when_the_new_one_is_missing() {
+        let d = temp_dir("migrate");
+        let old = d.join("Napwall").join("config.toml");
+        let new = d.join("NapWallpaper").join("config.toml");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "fit_mode = \"fit\"\n").unwrap();
+        migrate_legacy(&old, &new);
+        assert_eq!(load_from(&new).fit_mode, FitMode::Fit);
+        assert!(old.exists());
+        std::fs::write(&old, "fit_mode = \"center\"\n").unwrap();
+        migrate_legacy(&old, &new);
+        assert_eq!(load_from(&new).fit_mode, FitMode::Fit);
+    }
+
+    #[test]
+    fn missing_legacy_config_creates_nothing() {
+        let d = temp_dir("nomigrate");
+        let new = d.join("NapWallpaper").join("config.toml");
+        migrate_legacy(&d.join("Napwall").join("config.toml"), &new);
+        assert!(!new.exists());
     }
 
     #[test]

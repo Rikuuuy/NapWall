@@ -48,9 +48,9 @@ Not a design target (the targets are for 1080p), recorded separately. File: 3840
 - CPU 1.58% of total over 10 s.
 - GPU Video Decode 60–99%, Video Processing 47–68%: the decoder is close to its limit.
 - Commit size (private bytes) about 340 MB, steady. Private working set moved between 33 and 269 MB, depending on when Windows trimmed it, and GPU shared memory was about 758 MB. The owner saw "100 MB+" in Task Manager right after loading and under 50 MB later; that is the same trimming.
-- The memory is the Media Foundation decoder and video processor surfaces for a 4K frame, which Napwall does not allocate. Napwall's own buffers are the two swap chains (about 58 MB of GPU memory, see above).
+- The memory is the Media Foundation decoder and video processor surfaces for a 4K frame, which NapWallpaper does not allocate. NapWallpaper's own buffers are the two swap chains (about 58 MB of GPU memory, see above).
 
-Napwall now shows a non-blocking warning for videos above 2560×1600 or 61 FPS and suggests a 1080p or 1440p, 30–60 FPS version.
+NapWallpaper now shows a non-blocking warning for videos above 2560×1600 or 61 FPS and suggests a 1080p or 1440p, 30–60 FPS version.
 ## Missed target: MP4 private working set
 
 The MP4 run peaks at 85.0 MB (85.7 MB on the final build) against the 80 MB target. The target is unchanged.

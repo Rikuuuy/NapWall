@@ -63,7 +63,7 @@ pub enum RenderEvent {
     SurfaceLost(SurfaceId),
     /// The file is now the current source.
     Loaded(PathBuf),
-    /// The video just loaded is heavier than Napwall's targets; it plays anyway.
+    /// The video just loaded is heavier than NapWallpaper's targets; it plays anyway.
     HeavyVideo { path: PathBuf, size: Size, fps: Option<f64> },
     /// The file could not be played; the previous source keeps playing.
     LoadFailed(PathBuf, MediaError),
@@ -90,7 +90,7 @@ impl RenderHandle {
         let events = EventQueue::default();
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new().name("napwall-render".into()).spawn({
+        let thread = std::thread::Builder::new().name("napwallpaper-render".into()).spawn({
             let wake = Arc::clone(&wake);
             let events = Arc::clone(&events);
             let commands = tx.clone();

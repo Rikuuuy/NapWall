@@ -93,7 +93,7 @@ mod tests {
     fn writes_an_mp4_container() {
         let _com = ComGuard::init_mta().unwrap();
         let _mf = MfRuntime::start().unwrap();
-        let path = std::env::temp_dir().join(format!("napwall-enc-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("napwallpaper-enc-{}.mp4", std::process::id()));
         write_test_mp4(&path, 320, 180, 30, 1).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.len() > 1000);

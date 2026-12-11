@@ -1,4 +1,4 @@
-//! Command line: `napwall [--test-pattern] [FILE]`.
+//! Command line: `napwallpaper [--test-pattern] [FILE]`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -36,17 +36,17 @@ mod tests {
 
     #[test]
     fn test_pattern_flag() {
-        assert_eq!(parse_args(os(&["napwall", "--test-pattern"])), Args { test_pattern: true, file: None });
+        assert_eq!(parse_args(os(&["napwallpaper", "--test-pattern"])), Args { test_pattern: true, file: None });
     }
 
     #[test]
     fn first_non_flag_is_the_file() {
-        let a = parse_args(os(&["napwall", r"C:\Users\Ridho\Videos\my clip.mp4"]));
+        let a = parse_args(os(&["napwallpaper", r"C:\Users\Ridho\Videos\my clip.mp4"]));
         assert_eq!(a.file, Some(PathBuf::from(r"C:\Users\Ridho\Videos\my clip.mp4")));
     }
 
     #[test]
     fn unknown_flags_are_ignored() {
-        assert_eq!(parse_args(os(&["napwall", "--verbose"])), Args::default());
+        assert_eq!(parse_args(os(&["napwallpaper", "--verbose"])), Args::default());
     }
 }

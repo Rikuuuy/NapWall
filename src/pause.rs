@@ -96,15 +96,15 @@ const MAX_TIP_UNITS: usize = 127;
 /// The tray tooltip for `state`, with `file_name` cut on a char boundary to fit.
 pub fn status_text(state: &PauseState, file_name: Option<&str>) -> String {
     let text = match state.reason() {
-        Some(PauseReason::Manual) => "Napwall - paused",
-        Some(PauseReason::Locked) => "Napwall - paused (session locked)",
-        Some(PauseReason::Fullscreen) => "Napwall - paused (fullscreen app)",
-        Some(PauseReason::Covered) => "Napwall - paused (desktop covered)",
-        Some(PauseReason::OnBattery) => "Napwall - paused (on battery)",
+        Some(PauseReason::Manual) => "NapWallpaper - paused",
+        Some(PauseReason::Locked) => "NapWallpaper - paused (session locked)",
+        Some(PauseReason::Fullscreen) => "NapWallpaper - paused (fullscreen app)",
+        Some(PauseReason::Covered) => "NapWallpaper - paused (desktop covered)",
+        Some(PauseReason::OnBattery) => "NapWallpaper - paused (on battery)",
         None => match file_name {
-            None => "Napwall - no wallpaper selected",
+            None => "NapWallpaper - no wallpaper selected",
             Some(name) => {
-                let mut tip = String::from("Napwall - playing ");
+                let mut tip = String::from("NapWallpaper - playing ");
                 let mut units = tip.encode_utf16().count();
                 for c in name.chars() {
                     units += c.len_utf16();
@@ -189,19 +189,19 @@ mod tests {
     #[test]
     fn status_text_copy() {
         let mut s = PauseState::new(ALL_ON);
-        assert_eq!(status_text(&s, None), "Napwall - no wallpaper selected");
-        assert_eq!(status_text(&s, Some("rain.mp4")), "Napwall - playing rain.mp4");
+        assert_eq!(status_text(&s, None), "NapWallpaper - no wallpaper selected");
+        assert_eq!(status_text(&s, Some("rain.mp4")), "NapWallpaper - playing rain.mp4");
         s.set_condition(AutoReason::Covered, true);
-        assert_eq!(status_text(&s, Some("rain.mp4")), "Napwall - paused (desktop covered)");
+        assert_eq!(status_text(&s, Some("rain.mp4")), "NapWallpaper - paused (desktop covered)");
         s.set_condition(AutoReason::Fullscreen, true);
-        assert_eq!(status_text(&s, Some("rain.mp4")), "Napwall - paused (fullscreen app)");
+        assert_eq!(status_text(&s, Some("rain.mp4")), "NapWallpaper - paused (fullscreen app)");
         s.set_condition(AutoReason::Locked, true);
-        assert_eq!(status_text(&s, Some("rain.mp4")), "Napwall - paused (session locked)");
+        assert_eq!(status_text(&s, Some("rain.mp4")), "NapWallpaper - paused (session locked)");
         s.set_manual(true);
-        assert_eq!(status_text(&s, Some("rain.mp4")), "Napwall - paused");
+        assert_eq!(status_text(&s, Some("rain.mp4")), "NapWallpaper - paused");
         let mut b = PauseState::new(ALL_ON);
         b.set_condition(AutoReason::OnBattery, true);
-        assert_eq!(status_text(&b, Some("x.gif")), "Napwall - paused (on battery)");
+        assert_eq!(status_text(&b, Some("x.gif")), "NapWallpaper - paused (on battery)");
     }
 
     #[test]

@@ -1,15 +1,15 @@
 <#
 .SYNOPSIS
-  Measures the running napwall process: CPU, private working set and GPU Video Decode use.
+  Measures the running napwallpaper process: CPU, private working set and GPU Video Decode use.
 .DESCRIPTION
-  Needs exactly one napwall process. Over -Seconds seconds it measures:
+  Needs exactly one napwallpaper process. Over -Seconds seconds it measures:
   - cpu_pct_total: process CPU time / (wall time x logical processors) x 100, over the whole window.
   - private_ws_mb_avg/max: WorkingSetPrivate from Win32_PerfFormattedData_PerfProc_Process, sampled every second.
   - video_decode_pct_avg/max: sum of UtilizationPercentage over this process's VideoDecode GPU engine
     instances (Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine), sampled every second.
   Uses WMI class names and process times, not perf-counter paths, so it works on non-English Windows.
   Prints one summary line and writes target/measure/<Label>.json.
-  Exit codes: 0 measured, 1 not exactly one napwall process (or it exited during the run).
+  Exit codes: 0 measured, 1 not exactly one napwallpaper process (or it exited during the run).
 #>
 param(
     [int]$Seconds = 60,
@@ -19,9 +19,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$procs = @(Get-Process -Name napwall -ErrorAction SilentlyContinue)
+$procs = @(Get-Process -Name napwallpaper -ErrorAction SilentlyContinue)
 if ($procs.Count -ne 1) {
-    Write-Host "measure: expected exactly one napwall process, found $($procs.Count)"
+    Write-Host "measure: expected exactly one napwallpaper process, found $($procs.Count)"
     exit 1
 }
 $proc = $procs[0]
@@ -65,7 +65,7 @@ for ($i = 1; $i -le $Seconds; $i++) {
     if ($sleep -gt [TimeSpan]::Zero) { Start-Sleep -Milliseconds ([int]$sleep.TotalMilliseconds) }
     $proc.Refresh()
     if ($proc.HasExited) {
-        Write-Host "measure: napwall exited during the run"
+        Write-Host "measure: napwallpaper exited during the run"
         exit 1
     }
     $mb = Get-PrivateMb

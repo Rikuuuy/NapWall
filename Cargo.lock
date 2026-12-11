@@ -41,8 +41,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "napwall"
-version = "0.1.0"
+name = "napwallpaper"
+version = "0.1.1"
 dependencies = [
  "gif",
  "serde",

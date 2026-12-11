@@ -10,9 +10,9 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use gif::{Encoder, Frame, Repeat};
-use napwall::platform::com::ComGuard;
-use napwall::platform::mf::MfRuntime;
-use napwall::platform::mf_encode::write_test_mp4;
+use napwallpaper::platform::com::ComGuard;
+use napwallpaper::platform::mf::MfRuntime;
+use napwallpaper::platform::mf_encode::write_test_mp4;
 
 const WIDTH: u16 = 480;
 const HEIGHT: u16 = 270;

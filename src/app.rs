@@ -353,7 +353,7 @@ impl App {
                         && let Some(tray) = &self.tray
                     {
                         let text = heavy_video_message(&display_name(&path), size, fps);
-                        tray.notify_warning("Napwall: heavy video", &text);
+                        tray.notify_warning("NapWallpaper: heavy video", &text);
                     }
                 }
                 // The render thread reports each failure once, not once per monitor.

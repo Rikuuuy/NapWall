@@ -22,9 +22,10 @@ use crate::platform::process::{
 use crate::platform::registry::exe_path;
 use crate::platform::tray::{Tray, TrayMenuState};
 use crate::platform::watch::{self, Watchers};
-use crate::platform::window::{Ui, UiEvent, WallpaperWindow, WindowHandle};
+use crate::platform::window::{Ui, UiEvent, WallpaperWindow, WindowHandle, arm_watchdog, cancel_watchdog};
 use crate::render::{RenderCmd, RenderEvent, RenderHandle, SurfaceId};
 use crate::startup::{StartupFile, resolve_startup_file};
+use crate::watchdog::{self, Check};
 
 /// One monitor, the wallpaper window that covers it, and its render surface.
 struct Wall {
@@ -33,6 +34,8 @@ struct Wall {
     window: WallpaperWindow,
     /// False while the monitor is fully covered; mirrors the render surface's flag.
     drawing: bool,
+    /// The window is showing a real frame.
+    shown: bool,
 }
 
 impl Wall {
@@ -72,16 +75,23 @@ struct App {
     walls: Vec<Wall>,
     /// Ids come from this counter and are never reused.
     next_id: u32,
+    /// The file last sent with `Load`; the watchdog reloads it.
+    wanted: Option<PathBuf>,
+    /// Watchdog retries since the last check that found every monitor showing a frame.
+    retries: u32,
+    /// Set when the watchdog gave up; shown in the tooltip.
+    failure: Option<&'static str>,
 }
 
 pub fn run() -> i32 {
     let Some(_instance) = single_instance() else { return 0 };
+    crate::log!("NapWallpaper {} starting, args {:?}", env!("CARGO_PKG_VERSION"), std::env::args().skip(1).collect::<Vec<_>>());
     set_dpi_awareness();
     install_crash_handlers();
     let _com = match ComGuard::init_sta() {
         Ok(g) => g,
         Err(e) => {
-            diag!("COM init failed: {e}");
+            crate::log!("COM init failed: {e}");
             return 1;
         }
     };
@@ -91,7 +101,7 @@ pub fn run() -> i32 {
     let ui = match Ui::create() {
         Ok(ui) => ui,
         Err(e) => {
-            diag!("controller window failed: {e}");
+            crate::log!("controller window failed: {e}");
             return 1;
         }
     };
@@ -103,7 +113,7 @@ pub fn run() -> i32 {
     let render = match RenderHandle::spawn(ui.handle()) {
         Ok(r) => r,
         Err(e) => {
-            diag!("render thread failed: {e}");
+            crate::log!("render thread failed: {e}");
             return 1;
         }
     };
@@ -128,6 +138,9 @@ pub fn run() -> i32 {
         watch: None,
         walls: Vec::new(),
         next_id: 0,
+        wanted: None,
+        retries: 0,
+        failure: None,
     };
     // The exe may have been moved or replaced since Start with Windows was turned on.
     if let Err(e) = exe_path().and_then(|exe| autostart::repair(&REAL_KEYS, &exe)) {
@@ -142,9 +155,12 @@ pub fn run() -> i32 {
         app.send(RenderCmd::TestPattern);
     } else {
         match resolve_startup_file(args.file.as_deref(), &app.config, Path::exists) {
-            StartupFile::Play(p) => app.send(RenderCmd::Load(p)),
+            StartupFile::Play(p) => app.load(p),
             // `last_file` stays in the config: the drive may come back.
-            StartupFile::Missing(path) => show_error(app.ui, &MediaError::NotFound { path }.to_string()),
+            StartupFile::Missing(path) => {
+                crate::log!("startup file missing: {}", path.display());
+                show_error(app.ui, &MediaError::NotFound { path }.to_string())
+            }
             StartupFile::Idle => {}
         }
     }
@@ -172,6 +188,7 @@ pub fn run() -> i32 {
         }
         // A lost device is caught at the next present.
         UiEvent::Resumed => app.on_layout_changed(),
+        UiEvent::Watchdog => app.on_watchdog(),
     });
     if let Err(e) = result {
         diag!("message loop failed: {e}");
@@ -201,10 +218,15 @@ impl App {
         if play != self.playing {
             self.playing = play;
             self.send(if play { RenderCmd::Play } else { RenderCmd::Pause });
+            crate::log!("{} ({:?})", if play { "play" } else { "pause" }, self.pause.reason());
         }
         if let Some(tray) = &self.tray {
             let name = self.current.as_deref().map(display_name);
-            tray.set_tooltip(&status_text(&self.pause, name.as_deref()));
+            let text = match self.failure {
+                Some(f) => format!("NapWallpaper - {f}"),
+                None => status_text(&self.pause, name.as_deref()),
+            };
+            tray.set_tooltip(&text);
         }
     }
 
@@ -285,7 +307,12 @@ impl App {
                         Err(e) => show_error(self.ui, &e.to_string()),
                         Ok(_) => {
                             self.chosen = Some(path.clone());
-                            self.send(RenderCmd::Load(path));
+                            // After the frame check gave up there are no windows left.
+                            if self.failure.take().is_some() {
+                                let _ = self.reattach();
+                            }
+                            self.load(path);
+                            self.arm_check(watchdog::FIRST_CHECK_MS);
                         }
                     }
                 }
@@ -346,18 +373,19 @@ impl App {
             match e {
                 // A window appears only once it has a real frame, so there is no black flash.
                 RenderEvent::FramePresented(id) => {
-                    if let Some(wall) = self.walls.iter().find(|w| w.id == id) {
+                    if let Some(wall) = self.walls.iter_mut().find(|w| w.id == id) {
                         wall.window.show();
+                        wall.shown = true;
                     }
                 }
                 RenderEvent::SurfaceLost(id) => {
-                    diag!("surface {id:?} lost");
+                    crate::log!("surface {id:?} lost");
                     if let Some(i) = self.walls.iter().position(|w| w.id == id) {
                         self.remove_wall(i);
                     }
                 }
                 RenderEvent::Loaded(path) => {
-                    diag!("playing {}", path.display());
+                    crate::log!("playing {}", path.display());
                     self.config.last_file = Some(path.clone());
                     self.current = Some(path);
                     self.save();
@@ -373,6 +401,8 @@ impl App {
                 }
                 // The render thread reports each failure once, not once per monitor.
                 RenderEvent::LoadFailed(_, e) | RenderEvent::PlaybackFailed(_, e) => {
+                    crate::log!("error shown: {e}");
+                    self.wanted = self.current.clone();
                     show_error(self.ui, &e.to_string());
                 }
             }
@@ -385,10 +415,10 @@ impl App {
         let Some(host) = &self.host else { return };
         match WallpaperWindow::create_attached(host, monitor.rect) {
             Ok(window) => {
-                let wall = Wall { id: SurfaceId(self.next_id), monitor, window, drawing: true };
+                let wall = Wall { id: SurfaceId(self.next_id), monitor, window, drawing: true, shown: false };
                 self.next_id += 1;
                 let size = wall.window.client_size();
-                diag!("{}: rect {:?}, window client {:?}", wall.monitor.device, wall.monitor.rect, size);
+                crate::log!("{}: rect {:?}, window client {:?}", wall.monitor.device, wall.monitor.rect, size);
                 self.send(RenderCmd::AttachSurface {
                     id: wall.id,
                     hwnd: wall.window.handle(),
@@ -397,7 +427,7 @@ impl App {
                 });
                 self.walls.push(wall);
             }
-            Err(e) => diag!("{}: attach failed, skipped: {e}", monitor.device),
+            Err(e) => crate::log!("{}: attach failed, skipped: {e}", monitor.device),
         }
     }
 
@@ -428,16 +458,66 @@ impl App {
         self.watch = None;
         let found = find_host();
         if let Err(e) = &found {
-            diag!("{e}");
+            crate::log!("attach: {e}");
         }
         self.host = found.as_ref().ok().copied();
         self.watch = self.host.as_ref().and_then(watch_host);
         if self.host.is_some() {
-            for m in all_monitors() {
+            let monitors = all_monitors();
+            crate::log!("attach: {} monitor(s)", monitors.len());
+            for m in monitors {
                 self.add_wall(m);
             }
+            self.arm_check(watchdog::FIRST_CHECK_MS);
         }
         found.map(|_| ())
+    }
+
+    /// Sends `Load` and remembers the file for the watchdog.
+    fn load(&mut self, path: PathBuf) {
+        crate::log!("load {}", path.display());
+        self.wanted = Some(path.clone());
+        self.send(RenderCmd::Load(path));
+    }
+
+    /// Starts the one-shot frame check, only when something should be on screen.
+    fn arm_check(&self, ms: u32) {
+        if self.wanted.is_some() || !self.walls.is_empty() {
+            arm_watchdog(self.ui, ms);
+        }
+    }
+
+    /// The frame check: every drawing monitor should show a real frame by now. Otherwise attach
+    /// and load again, a bounded number of times, then remove the windows so the normal
+    /// wallpaper shows. Nothing is armed again once it is done.
+    fn on_watchdog(&mut self) {
+        let waiting = if self.wanted.is_none() { 0 } else { self.walls.iter().filter(|w| w.drawing && !w.shown).count() };
+        let decision = watchdog::check(self.retries, waiting);
+        crate::log!("frame check: {waiting} monitor(s) without a frame, retries {}: {decision:?}", self.retries);
+        match decision {
+            Check::Done => {
+                self.retries = 0;
+                if self.failure.take().is_some() {
+                    self.apply_pause();
+                }
+            }
+            Check::Retry { after_ms } => {
+                self.retries += 1;
+                let _ = self.reattach();
+                if let Some(p) = self.wanted.clone() {
+                    self.load(p);
+                }
+                self.arm_check(after_ms);
+            }
+            Check::GiveUp => {
+                self.retries = 0;
+                self.remove_all_walls();
+                repaint_desktop();
+                cancel_watchdog(self.ui);
+                self.failure = Some("couldn't show the wallpaper, see napwallpaper.log");
+                self.apply_pause();
+            }
+        }
     }
 
     /// Explorer went away and took our windows with it; it posts one of these per window, so
@@ -446,7 +526,7 @@ impl App {
         if self.walls.iter().all(|w| w.window.handle().is_alive()) {
             return;
         }
-        diag!("wallpaper window destroyed; waiting for Explorer");
+        crate::log!("wallpaper window destroyed; waiting for Explorer");
         self.remove_all_walls();
     }
 
@@ -455,7 +535,7 @@ impl App {
         let windows_alive = self.walls.iter().all(|w| w.window.handle().is_alive());
         match layout_action(host_valid, windows_alive) {
             LayoutAction::Reattach => {
-                diag!("layout changed: reattach");
+                crate::log!("layout changed: reattach");
                 let _ = self.reattach();
             }
             LayoutAction::Reposition => self.reposition(),
@@ -510,6 +590,8 @@ impl App {
     /// repainted and the tray icon removed. Runs synchronously for `EndSession`, before
     /// Windows ends the session.
     fn exit(&mut self) {
+        crate::log!("exit");
+        cancel_watchdog(self.ui);
         self.watchers = None;
         self.watch = None;
         if let Some(r) = self.render.take() {

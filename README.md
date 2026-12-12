@@ -74,6 +74,8 @@ napwallpaper.exe "C:\Videos\rain.mp4"
 
 Only one copy runs at a time.
 
+**Log file.** NapWallpaper writes a short diagnostic log to `%LOCALAPPDATA%\NapWallpaper\napwallpaper.log`: startup, desktop attach, monitors, the Direct3D and Media Foundation setup, file loads, the first frame on each monitor, play/pause and errors. It is a few lines per event, never per frame, and is capped at 256 KB with one older copy (`napwallpaper.log.1`). If the wallpaper doesn't show, send this file with the report. If no frame appears within a few seconds, NapWallpaper retries twice and then removes its windows so the normal Windows wallpaper shows; the tray tooltip then points to the log.
+
 ## How it works
 
 NapWallpaper runs two threads.

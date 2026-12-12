@@ -95,9 +95,9 @@ pub fn find_host() -> Result<Host, AttachError> {
         SendMessageTimeoutW(progman, SPAWN_WORKERW, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None);
     }
     let snapshot = snapshot(progman);
-    diag!("desktop snapshot: {snapshot:?}");
+    crate::log!("desktop snapshot: {snapshot:?}");
     let host = choose_host(&snapshot).ok_or(AttachError::NoDesktop)?;
-    diag!("desktop host: {host:?}");
+    crate::log!("desktop host: {host:?}");
     Ok(host)
 }
 

@@ -348,6 +348,30 @@ mod tests {
         assert!(panel.chunks_exact(288 * 4).all(|row| !black(&row[..4])));
     }
 
+    /// The v0.1.3 black-wallpaper bug: right at `Ready` there is no frame yet, and a transfer
+    /// "succeeds" with a black target. A paused engine still delivers its first frame later.
+    #[test]
+    #[ignore = "needs a GPU and Media Foundation; run `cargo run --example gen_samples` first"]
+    fn paused_engine_has_no_frame_at_ready_but_delivers_one() {
+        let _com = ComGuard::init_mta().unwrap();
+        let _mf = MfRuntime::start().unwrap();
+        let gpu = Gpu::create().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let player = VideoPlayer::open(&gpu, &sample("sample-1080p.mp4"), Box::new(move |e| drop(tx.send(e)))).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(VideoEvent::Ready));
+        player.pause();
+        let native = player.native_size().unwrap();
+        let size = Size { width: 320, height: 180 };
+        let early = transfer(&gpu, &player, native, size);
+        assert!(!early.chunks_exact(4).any(is_background), "expected no picture before the first tick");
+        let start = Instant::now();
+        while !player.on_video_stream_tick() {
+            assert!(start.elapsed() < Duration::from_secs(2), "paused engine gave no first frame");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(transfer(&gpu, &player, native, size).chunks_exact(4).any(is_background));
+    }
+
     #[test]
     #[ignore = "needs Media Foundation"]
     fn garbage_mp4_reports_an_error() {

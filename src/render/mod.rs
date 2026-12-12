@@ -179,7 +179,8 @@ fn render_thread(
     };
     // Declared before the renderer, so every video player shuts down before Media Foundation.
     // Without it GIFs still play and an MP4 fails to load.
-    let _mf = MfRuntime::start().map_err(|e| diag!("Media Foundation startup failed: {e}")).ok();
+    let _mf = MfRuntime::start().map_err(|e| crate::log!("Media Foundation startup failed: {e}")).ok();
+    crate::log!("render thread ready (D3D11 device, Media Foundation {})", if _mf.is_some() { "ok" } else { "failed" });
     let _ = ready.send(Ok(()));
 
     let mut r = Renderer {
@@ -244,6 +245,9 @@ struct Video {
     native: Size,
     /// A playback error stopped it; the last frame stays and nothing ticks.
     failed: bool,
+    /// The engine has produced a frame. Until then nothing is drawn: `TransferVideoFrame`
+    /// succeeds but leaves the target black, and the window would show that black.
+    has_frame: bool,
     /// A heavy video's current frame, converted once and drawn on every surface; `None` when
     /// each surface gets its own `TransferVideoFrame`.
     frame: Option<FrameTexture>,
@@ -304,7 +308,7 @@ impl Renderer {
                         self.handle_failures(failures, true);
                     }
                     Err(e) => {
-                        diag!("swap chain for {id:?} failed: {e}");
+                        crate::log!("swap chain for {id:?} failed: {e}");
                         self.push(RenderEvent::SurfaceLost(id));
                     }
                 }
@@ -387,11 +391,11 @@ impl Renderer {
         });
         match VideoPlayer::open(&self.gpu, &path, on_event) {
             Ok(player) => {
-                let video = Video { player, path, load_id, native: Size::default(), failed: false, frame: None };
+                let video = Video { player, path, load_id, native: Size::default(), failed: false, has_frame: false, frame: None };
                 self.pending = Some(Box::new(video));
             }
             Err(e) => {
-                diag!("load {} failed: {e}", path.display());
+                crate::log!("load {} failed: {e}", path.display());
                 self.push(RenderEvent::LoadFailed(path, e));
             }
         }
@@ -404,7 +408,7 @@ impl Renderer {
             let native = match event {
                 VideoEvent::Ready => video.player.native_size(),
                 VideoEvent::Error(e) => {
-                    diag!("load {} failed: {e}", video.path.display());
+                    crate::log!("load {} failed: {e}", video.path.display());
                     self.push(RenderEvent::LoadFailed(video.path, e));
                     return;
                 }
@@ -414,7 +418,7 @@ impl Renderer {
                 self.push(RenderEvent::LoadFailed(video.path, MediaError::Corrupt { name }));
                 return;
             };
-            diag!("loaded {}: {native:?}", video.path.display());
+            crate::log!("loaded {}: {native:?}", video.path.display());
             video.native = native;
             if self.playing {
                 video.player.play();
@@ -438,7 +442,7 @@ impl Renderer {
         let Source::Video(video) = &mut self.source else { return };
         // `Ready` comes again after each loop; only errors matter for the current video.
         if let (true, VideoEvent::Error(e)) = (video.load_id == load_id, event) {
-            diag!("playback of {} failed: {e}", video.path.display());
+            crate::log!("playback of {} failed: {e}", video.path.display());
             video.failed = true;
             let path = video.path.clone();
             self.push(RenderEvent::PlaybackFailed(path, e));
@@ -453,7 +457,9 @@ impl Renderer {
             Source::Gif(_) => self.gif_due.is_some(),
             Source::Video(ref v) => !v.failed,
         };
-        self.playing && changes && self.surfaces.iter().any(|(_, s)| s.drawing)
+        // A paused video still ticks until its first frame arrives, then stops.
+        let first_frame = matches!(&self.source, Source::Video(v) if !v.has_frame);
+        (self.playing || first_frame) && changes && self.surfaces.iter().any(|(_, s)| s.drawing)
     }
 
     /// One timer tick of the current source.
@@ -465,19 +471,33 @@ impl Renderer {
                 self.handle_failures(failures, true);
             }
             Source::Gif(_) => self.gif_tick(),
-            // One decoded frame, copied to every drawing surface, unless the cap skips it.
-            Source::Video(ref v) => {
-                let now = Instant::now();
-                if v.player.on_video_stream_tick() && video_frame_due(now, self.video_due, self.video_poll()) {
-                    self.video_due = next_video_due(now, self.video_due, self.cap);
-                    if let Some(sent) = self.play_sent.take() {
-                        diag!("first video frame {} ms after Play", sent.elapsed().as_millis());
-                    }
-                    let failures = self.draw(None);
-                    self.handle_failures(failures, true);
-                }
-            }
+            Source::Video(_) => self.video_tick(),
         }
+    }
+
+    /// One decoded frame, copied to every drawing surface, unless the cap skips it. The first
+    /// frame is always drawn.
+    fn video_tick(&mut self) {
+        let now = Instant::now();
+        let poll = self.video_poll();
+        let Source::Video(v) = &mut self.source else { return };
+        if !v.player.on_video_stream_tick() {
+            return;
+        }
+        let first = !v.has_frame;
+        v.has_frame = true;
+        if !first && !video_frame_due(now, self.video_due, poll) {
+            return;
+        }
+        if first {
+            crate::log!("first video frame decoded");
+        }
+        self.video_due = next_video_due(now, self.video_due, self.cap);
+        if let Some(sent) = self.play_sent.take() {
+            diag!("first video frame {} ms after Play", sent.elapsed().as_millis());
+        }
+        let failures = self.draw(None);
+        self.handle_failures(failures, true);
     }
 
     /// Opens `path` once for every monitor. A failure keeps the current source.
@@ -490,7 +510,7 @@ impl Renderer {
         };
         match opened {
             Ok((player, first)) => {
-                diag!("loaded {}: {:?}", path.display(), player.size());
+                crate::log!("loaded {}: {:?}", path.display(), player.size());
                 // The newest choice wins over a video still loading.
                 self.pending = None;
                 self.source = Source::Gif(Box::new(player));
@@ -501,7 +521,7 @@ impl Renderer {
                 self.push(RenderEvent::Loaded(path));
             }
             Err(e) => {
-                diag!("load {} failed: {e}", path.display());
+                crate::log!("load {} failed: {e}", path.display());
                 self.push(RenderEvent::LoadFailed(path, e));
             }
         }
@@ -581,7 +601,7 @@ impl Renderer {
             }
         }
         for id in first {
-            diag!("first frame presented on {id:?}");
+            crate::log!("first frame presented on {id:?}");
             self.push(RenderEvent::FramePresented(id));
         }
         failures
@@ -592,6 +612,9 @@ impl Renderer {
     /// runs once instead of once per surface. Lighter videos are copied per surface in `draw_frame`.
     fn convert_video_frame(&mut self) -> Result<(), PresentError> {
         let Source::Video(video) = &mut self.source else { return Ok(()) };
+        if !video.has_frame {
+            return Ok(());
+        }
         let sizes: Vec<Size> = self.surfaces.iter().map(|(_, s)| s.surface.size()).collect();
         if !shares_frame(video.native, sizes.len()) {
             video.frame = None;
@@ -618,18 +641,18 @@ impl Renderer {
             match e {
                 PresentError::DeviceLost => device_lost = true,
                 PresentError::SurfaceGone => {
-                    diag!("SurfaceGone on {id:?}; dropping it");
+                    crate::log!("SurfaceGone on {id:?}; dropping it");
                     self.surfaces.retain(|(i, _)| *i != id);
                     self.push(RenderEvent::SurfaceLost(id));
                 }
-                PresentError::Other(hr) => diag!("present on {id:?} failed: {hr:?}"),
+                PresentError::Other(hr) => crate::log!("present on {id:?} failed: {hr:?}"),
             }
         }
         if device_lost {
             if may_recover {
                 self.recover_device();
             } else {
-                diag!("DeviceLost again right after recreating the device");
+                crate::log!("DeviceLost again right after recreating the device");
             }
         }
     }
@@ -638,11 +661,11 @@ impl Renderer {
     /// re-uploads the current GIF frame and redraws once. A video is bound to the old device,
     /// so it is opened again on the same path and restarts from the beginning when `Ready`.
     fn recover_device(&mut self) {
-        diag!("DeviceLost; recreating the device and {} surfaces", self.surfaces.len());
+        crate::log!("DeviceLost; recreating the device and {} surfaces", self.surfaces.len());
         let (gpu, blitter) = match Gpu::create().and_then(|g| Blitter::new(&g).map(|b| (g, b))) {
             Ok(pair) => pair,
             Err(e) => {
-                diag!("device recreation failed, retrying on the next frame: {e}");
+                crate::log!("device recreation failed, retrying on the next frame: {e}");
                 return;
             }
         };
@@ -754,6 +777,7 @@ fn draw_frame(
             surface.present()?;
             Ok(true)
         }
+        Source::Video(video) if !video.has_frame => Ok(false),
         Source::Video(video) if video.frame.is_none() => {
             let size = surface.size();
             let Some(placement) = place(video.native, size, fit) else { return Ok(false) };

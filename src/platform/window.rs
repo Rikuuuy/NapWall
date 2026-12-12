@@ -74,6 +74,8 @@ pub enum UiEvent {
     SessionLock(bool),
     PowerSource { on_battery: bool },
     Resumed,
+    /// The startup/recovery frame-check timer fired (see `watchdog`).
+    Watchdog,
 }
 
 /// Explorer's `TaskbarCreated` broadcast message id (0 until `Ui::create`).
@@ -82,6 +84,8 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Timer on the controller that collapses a burst of display/setting changes into one event.
 const LAYOUT_DEBOUNCE_TIMER: usize = 1;
 const LAYOUT_DEBOUNCE_MS: u32 = 300;
+/// One-shot timer for the startup/recovery frame check.
+const WATCHDOG_TIMER: usize = 2;
 
 /// The handler passed to `Ui::run`, with its lifetime erased.
 type HandlerPtr = *mut (dyn FnMut(UiEvent) + 'static);
@@ -275,6 +279,11 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             push_event(UiEvent::LayoutChanged);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == WATCHDOG_TIMER => {
+            let _ = unsafe { KillTimer(Some(hwnd), WATCHDOG_TIMER) };
+            push_event(UiEvent::Watchdog);
+            LRESULT(0)
+        }
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
@@ -295,6 +304,16 @@ unsafe extern "system" fn controller_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 /// (Re)starts the one-shot debounce timer; it only exists after a display or setting change.
 fn arm_layout_debounce(hwnd: HWND) {
     unsafe { SetTimer(Some(hwnd), LAYOUT_DEBOUNCE_TIMER, LAYOUT_DEBOUNCE_MS, None) };
+}
+
+/// (Re)starts the one-shot frame-check timer on controller.
+pub fn arm_watchdog(controller: WindowHandle, ms: u32) {
+    unsafe { SetTimer(Some(controller.hwnd()), WATCHDOG_TIMER, ms, None) };
+}
+
+/// Stops the frame-check timer, if it runs.
+pub fn cancel_watchdog(controller: WindowHandle) {
+    let _ = unsafe { KillTimer(Some(controller.hwnd()), WATCHDOG_TIMER) };
 }
 
 /// Arms the same debounce from the UI thread's WinEvent callback (Explorer changed the host).

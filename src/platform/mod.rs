@@ -3,6 +3,7 @@ pub mod com;
 pub mod d3d;
 pub mod desktop;
 pub mod dialog;
+pub mod logfile;
 pub mod mf;
 pub mod mf_encode;
 pub mod monitor;

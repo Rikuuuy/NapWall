@@ -17,6 +17,7 @@ pub mod pacing;
 pub mod pause;
 pub mod render;
 pub mod startup;
+pub mod watchdog;
 
 /// Prints `napwallpaper: <msg>` to stderr in debug builds; does nothing in release builds.
 #[macro_export]
@@ -25,6 +26,15 @@ macro_rules! diag {
         if cfg!(debug_assertions) {
             eprintln!("napwallpaper: {}", format_args!($($t)*))
         }
+    };
+}
+
+/// Like `diag!`, and also appends the line to the persistent log in every build
+/// (`%LOCALAPPDATA%\NapWallpaper\napwallpaper.log`). For events, never per frame.
+#[macro_export]
+macro_rules! log {
+    ($($t:tt)*) => {
+        $crate::platform::logfile::write(format_args!($($t)*))
     };
 }
 
